@@ -768,6 +768,17 @@ namespace OStrandsLink {
             if (!(upper && lower)) walk(root);
             if (upper && lower) mouth = (upper->world.translate + lower->world.translate) * 0.5f;
         }
+        {   // 2.7d: SMP Head - DeepFit 0.6.9g+ knows the middle of his lips as it has moved them (DeepFit_MouthFrame)
+            using Fn = bool (*)(RE::Actor*, float*, float*, float*);
+            static Fn fn = nullptr;
+            static bool tried = false;
+            if (!tried) {
+                if (auto m = REX::W32::GetModuleHandleW(L"DeepFit.dll")) fn = reinterpret_cast<Fn>(REX::W32::GetProcAddress(m, "DeepFit_MouthFrame"));
+                tried = true;
+            }
+            float c[3];
+            if (fn && fn(a, c, nullptr, nullptr)) mouth = {c[0], c[1], c[2]};
+        }
         float rgb[3] = {0.925f, 0.914f, 0.871f};
         if (kind == 3 && giver) Colour::CumColour(giver, rgb);
         const int spurts = kind == 1 ? 7 : kind == 2 ? 3 : 5;
