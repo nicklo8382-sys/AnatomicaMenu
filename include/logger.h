@@ -20,7 +20,7 @@ void SetupLog() {
     spdlog::flush_on(spdlog::level::info);
 #endif
     logger::info("Name of the plugin is {}.", pluginName);
-    logger::info("Version of the plugin is {}.", SKSE::PluginDeclaration::GetSingleton()->GetVersion());
+    logger::info("Version of the plugin is {}.", plugin->GetVersion().string("-"));
 }
 
 
