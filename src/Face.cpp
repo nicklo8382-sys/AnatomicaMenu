@@ -361,7 +361,7 @@ namespace Face {
                     const float forceK = g.gagByForce ? 1.0f + g.gagForce * ((0.35f + 1.25f * s.force) - 1.0f) : 1.0f;
                     if (deep && !s.deep && g.gag && now > s.gagUntil + 1.0 && Rand() < g.gagChance * ExpK(a->GetFormID()) * (0.6f + 0.6f * k) * forceK) {
                         s.gagUntil = now + g.gagTime;
-                        if (g.gagSound) Sounds::Play("gag", a, g.gagVol * (0.8f + 0.4f * s.force));   // (nothing when the folder is empty)
+                        if (g.gagSound && !DeepFitHere()) Sounds::Play("gag", a, g.gagVol * (0.8f + 0.4f * s.force));   // (nothing when the folder is empty; 2.7e: SMP Head - DeepFit plays the gag sound itself)
                         ToDeepFit("DeepFit_Gag", a, 0.6f + 0.6f * s.force);
                         ++g_exp[a->GetFormID()].gags;
                         if (g.looks && g.tears) { auto& L = g_look[a->GetFormID()]; L.v[Fluid::kTears] = std::min(1.0f, L.v[Fluid::kTears] + 0.35f); }
@@ -710,7 +710,7 @@ namespace Face {
                             if (Tr::SliderFloat("How much it matters", &f, 0.0f, 200.0f, "%.0f%%")) { g.gagForce = f / 100.0f; ch = true; }
                         }
                         ch |= Tr::Checkbox("Gag sounds", &g.gagSound);
-                        Help("WAV files in Data\\Sound\\Fx\\Anatomica\\gag (any names; add or replace them) - one plays when he gags, louder when it is rough. None are included yet.");
+                        Help("WAV files in Data\\Sound\\Fx\\Anatomica\\gag (any names; add or replace them) - one plays when he gags, louder when it is rough. None are included yet. With SMP Head - DeepFit installed, DeepFit plays the gag sound instead (its own, or these when it has none) - Anatomica stays quiet so there are never two.");
                         if (g.gagSound) {
                             ch |= Tr::SliderFloat("Gag volume", &g.gagVol, 0.0f, 2.0f, "x%.1f");
                             Tr::TextDisabled("%s", Lang::Fmt("{} gag sound files found", Sounds::Count("gag")).c_str());
