@@ -51,7 +51,17 @@ namespace {
         return false;
     }
     // CBPC: the men who wear the soft butt are taken off CBPC's male butt jiggle (read when the game starts)
-    std::string CbpcCond(int who) {
+    // 2.7.1: since 2.7.0 men's bounce comes from the conditioned file CBPConfig_zAnatomicaMale.txt (CBPC keeps one alias
+    // per bone, so the old MaleLButt alias is gone from the master file and the old way changed nothing). Now the men who
+    // wear the soft butt get a copy of that file with the butt's amplitude at 0, under a higher priority and a narrower
+    // condition: CBPConfig_zAnatomicaMaleSoftButt.txt (you / every man) and ...SoftButtFollowers.txt (your followers).
+    // An install from before 2.7.0 (MaleLButt in the master file) is still changed the old way
+    constexpr const char* kMen = "Data/SKSE/Plugins/CBPConfig_zAnatomicaMale.txt";
+    constexpr const char* kSoftYou = "Data/SKSE/Plugins/CBPConfig_zAnatomicaMaleSoftButt.txt";
+    constexpr const char* kSoftFol = "Data/SKSE/Plugins/CBPConfig_zAnatomicaMaleSoftButtFollowers.txt";
+    constexpr const char* kNever = "IsFemale() AND NOT IsFemale()";
+
+    std::string CbpcCond(int who) {   // (the old master-file way)
         switch (who) {
             case 1: return "NOT IsFemale() AND NOT ActorFormId(00000014)";
             case 2: return "NOT IsFemale() AND NOT ActorFormId(00000014) AND NOT IsPlayerTeammate()";
@@ -59,7 +69,77 @@ namespace {
             default: return "NOT IsFemale()";
         }
     }
+    bool LegacyMaster() {
+        std::ifstream f(kCbpc);
+        for (std::string l; f && std::getline(f, l);)
+            if (l.rfind("NPC L Butt=MaleLButt=", 0) == 0) return true;
+        return false;
+    }
+    std::vector<std::string> ReadLines(const char* path) {
+        std::vector<std::string> L;
+        std::ifstream f(path);
+        for (std::string l; f && std::getline(f, l);) {
+            if (!l.empty() && l.back() == '\r') l.pop_back();
+            L.push_back(l);
+        }
+        return L;
+    }
+    std::string MenCond(const std::vector<std::string>& men) {
+        for (auto& l : men)
+            if (l.rfind("Conditions", 0) == 0) {
+                const auto eq = l.find('=');
+                if (eq != std::string::npos) {
+                    std::string c = l.substr(eq + 1);
+                    while (!c.empty() && c.front() == ' ') c.erase(c.begin());
+                    return c;
+                }
+            }
+        return "NOT IsFemale()";
+    }
+    bool WriteSoft(const char* path, const std::vector<std::string>& men, const std::string& cond, int who) {
+        std::ofstream o(path, std::ios::trunc);
+        if (!o) return false;
+        for (auto& l : men) {
+            if (l.rfind("Conditions", 0) == 0) {
+                o << "Conditions = " << cond << "\n";
+                continue;
+            }
+            if (l.rfind("Priority", 0) == 0) {
+                o << "Priority = 60\n";
+                o << "# Anatomica soft butt (who=" << who << "): written by the Anatomica menu (Jiggle page) - the men who wear the soft\n";
+                o << "# butt keep every other bounce setting of CBPConfig_zAnatomicaMale.txt; their butt is left to SMP.\n";
+                continue;
+            }
+            if (l.rfind("LButt.amplitude", 0) == 0 || l.rfind("RButt.amplitude", 0) == 0) {
+                o << l.substr(0, l.find(' ')) << " 0 0\n";
+                continue;
+            }
+            o << l << "\n";
+        }
+        return static_cast<bool>(o);
+    }
+    bool NeverSoft(const char* path) {   // a soft file no longer wanted: kept, but for nobody
+        if (!std::filesystem::exists(path)) return true;
+        auto L = ReadLines(path);
+        std::ofstream o(path, std::ios::trunc);
+        if (!o) return false;
+        for (auto& l : L) {
+            if (l.rfind("Conditions", 0) == 0) l = std::string("Conditions = ") + kNever;
+            else if (l.rfind("# Anatomica soft butt (who=", 0) == 0) l = "# Anatomica soft butt (who=0): off - this file applies to nobody.";
+            o << l << "\n";
+        }
+        return static_cast<bool>(o);
+    }
+    int ReadSoftWho(const char* path) {
+        for (auto& l : ReadLines(path)) {
+            const auto p = l.find("# Anatomica soft butt (who=");
+            if (p == 0 && l.size() > 27) return std::clamp(l[27] - '0', 0, 3);
+        }
+        return 0;
+    }
     int ReadCbpc() {
+        if (std::filesystem::exists(kMen))
+            return std::max(ReadSoftWho(kSoftYou), ReadSoftWho(kSoftFol));
         std::ifstream f(kCbpc);
         if (!f) return -2;   // no Anatomica CBPC option installed
         for (std::string l; std::getline(f, l);) {
@@ -70,6 +150,19 @@ namespace {
         return 0;
     }
     bool WriteCbpc(int who) {
+        if (std::filesystem::exists(kMen)) {   // 2.7.1
+            const auto men = ReadLines(kMen);
+            const std::string mc = MenCond(men);
+            bool ok = true;
+            if (who == 1 || who == 2) ok &= WriteSoft(kSoftYou, men, mc + " AND ActorFormId(00000014)", who);
+            else if (who == 3) ok &= WriteSoft(kSoftYou, men, mc, who);
+            else ok &= NeverSoft(kSoftYou);
+            if (who == 2) ok &= WriteSoft(kSoftFol, men, mc + " AND IsPlayerTeammate()", who);
+            else ok &= NeverSoft(kSoftFol);
+            logger::info("Anatomica soft butt: CBPC men's files written for who={} ({})", who, ok ? "ok" : "could not write");
+            return ok;
+        }
+        if (!LegacyMaster()) return false;
         std::ifstream f(kCbpc);
         if (!f) return false;
         std::vector<std::string> L;
@@ -144,6 +237,11 @@ namespace SoftButt {
         }
     }
 
+    void MenFileChanged() {   // 2.7.1: the Jiggle page rewrote CBPConfig_zAnatomicaMale.txt - the soft-butt copies follow it
+        const int w = ReadCbpc();
+        if (w > 0) WriteCbpc(w);
+    }
+
     void RenderSection() {
         if (!Tr::CollapsingHeader("Soft butt (SMP physics)###softbutt")) return;
         const bool fsmp = Fsmp();
@@ -172,7 +270,7 @@ namespace SoftButt {
                 g_note = "Saved. Restart the game: CBPC reads who it should leave alone only when the game starts (until then CBPC "
                          "and SMP both move those men's butts).";
             } else {
-                g_note = "The soft butt is put on at once, but CBPCMasterConfig_HIMBO.txt (Anatomica's CBPC option) was not found - "
+                g_note = "The soft butt is put on at once, but CBPConfig_zAnatomicaMale.txt (Anatomica's CBPC option) was not found - "
                          "take those men off CBPC's butt jiggle yourself, or the two will fight.";
             }
         }

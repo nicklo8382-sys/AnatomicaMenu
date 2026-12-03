@@ -160,6 +160,67 @@ namespace {
         return true;
     }
 
+    // 2.7.1: since 2.7.0 men's bounce comes from CBPConfig_zAnatomicaMale.txt (the installer writes it with the jiggle you
+    // pick); the CBPConfig_Anatomica_Male*.txt files the page wrote before are no longer read by CBPC for men, so the
+    // page changed nothing. It now scales that file: its chest (LBreast, RBreast, ExtraBreast*), belly (Belly) and butt
+    // (LButt, RButt) lines, from a copy of it as the installer left it (kept in JiggleBase the first time; taken again
+    // whenever the file there is not one this page wrote - the installer was run again)
+    constexpr const char* kMenFile = "Data/SKSE/Plugins/CBPConfig_zAnatomicaMale.txt";
+    constexpr const char* kMenBase = "Data/SKSE/Plugins/AnatomicaMenu/JiggleBase/CBPConfig_zAnatomicaMale.txt";
+    constexpr const char* kMenMark = "# Anatomica menu jiggle:";
+
+    int PartOf(const std::string& sec) {   // 0 chest, 1 belly, 2 butt, -1 other
+        if (sec == "LBreast" || sec == "RBreast" || sec.rfind("ExtraBreast", 0) == 0) return 0;
+        if (sec == "Belly") return 1;
+        if (sec == "LButt" || sec == "RButt") return 2;
+        return -1;
+    }
+    bool WriteMenJiggle() {
+        namespace fs = std::filesystem;
+        if (!fs::exists(kMenFile)) return false;
+        bool ours = false;
+        {
+            std::ifstream in(kMenFile);
+            for (std::string l; in && std::getline(in, l);)
+                if (l.rfind(kMenMark, 0) == 0) { ours = true; break; }
+        }
+        std::error_code ec;
+        if (!ours || !fs::exists(kMenBase)) {
+            fs::create_directories(fs::path(kMenBase).parent_path(), ec);
+            fs::copy_file(kMenFile, kMenBase, fs::copy_options::overwrite_existing, ec);
+            if (ec) return false;
+        }
+        std::ifstream in(kMenBase);
+        if (!in) return false;
+        static const std::regex line_re(
+            R"(^(\S+)\.(amplitude|maxoffset|[XYZ](?:max|min)offset(?:Rot)?)(\s+)(-?[\d.]+)(\s+)(-?[\d.]+)(.*)$)");
+        std::ostringstream out;
+        bool marked = false;
+        std::string line;
+        while (std::getline(in, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            std::smatch mt;
+            const int part = std::regex_match(line, mt, line_re) ? PartOf(mt[1].str()) : -1;
+            if (part >= 0) {
+                const float m = std::max(0.0f, kJiggle[part].mult);
+                const float f = (mt[2] == "amplitude") ? m : std::max(1.0f, std::sqrt(m));
+                out << mt[1] << '.' << mt[2] << mt[3] << std::format("{:.4f}", std::stof(mt[4].str()) * f) << mt[5]
+                    << std::format("{:.4f}", std::stof(mt[6].str()) * f) << mt[7] << '\n';
+            } else {
+                out << line << '\n';
+                if (!marked && line.rfind("Priority", 0) == 0) {   // (after the header CBPC reads first)
+                    out << kMenMark << " chest x" << kJiggle[0].mult << ", belly x" << kJiggle[1].mult << ", butt x" << kJiggle[2].mult
+                        << " (from JiggleBase\\CBPConfig_zAnatomicaMale.txt - edit in game on the Jiggle page)\n";
+                    marked = true;
+                }
+            }
+        }
+        std::ofstream o(kMenFile, std::ios::trunc);
+        if (!o) return false;
+        o << out.str();
+        return static_cast<bool>(o);
+    }
+
     void HelpMarker(const char* text) {
         ImGuiMCP::SameLine();
         Tr::TextDisabled("(?)");
@@ -298,7 +359,11 @@ void __stdcall UI::Jiggle::Render() {
     for (auto& p : kJiggle) changed |= Tr::SliderFloat(p.label, &p.mult, 0.0f, 3.0f, "x%.2f");
     if (Tr::Button("Apply")) {
         int ok = 0;
-        for (auto& p : kJiggle) ok += WriteJiggle(p) ? 1 : 0;
+        if (WriteMenJiggle()) {   // 2.7.1: the men's file (2.7.0 and later); the soft butt's copies follow it
+            ok = static_cast<int>(std::size(kJiggle));
+            SoftButt::MenFileChanged();
+        } else
+            for (auto& p : kJiggle) ok += WriteJiggle(p) ? 1 : 0;   // an older install (its CBPConfig_Anatomica_Male*.txt)
         SaveIni();
         g_status = ok == static_cast<int>(std::size(kJiggle))
                        ? "Saved. CBPC reads these files when the game starts - restart to feel the change."
