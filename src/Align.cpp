@@ -419,19 +419,22 @@ namespace Align {
                         // 2.7.2: only when the animation really puts the schlong IN him - in his own hole, or where a woman's vagina
                         // would be (a scene made for a woman: that's the move this is for). Not when it is between his feet, along
                         // his body, held up against him or shown off - packs tag such stages as vaginal too (a horse footjob scene
-                        // moved him 69 units). Its tip must reach past the hole, and the hole be near its line.
+                        // moved him 69 units: his hole was twice the schlong's length away). Its tip has to reach his hole (or a
+                        // vagina's place) and not be far off to the side. 2.7.2b: "far off" in the schlong's own size - a horse
+                        // in a real anal stage sat 8-14 units off its line and was left out of place.
                         const float tv = s.tvSum * inv, latv = s.latvSum * inv, len = s.lenSum * inv;
                         const float sc = std::max(0.5f, a->GetScale());
-                        const float nearTol = std::max(3.0f * sc, 0.15f * len);           // (a horse's is long: a little more room)
-                        const bool inHole = t > -0.3f && t < 1.05f && lat < nearTol;
-                        const bool inVag = tv > -0.3f && tv < 1.05f && latv < nearTol;
+                        const float nearTol = std::max(6.0f * sc, 0.5f * len);
+                        const bool inHole = t > -0.3f && t < 1.3f && lat < nearTol;
+                        const bool inVag = tv > -0.3f && tv < 1.3f && latv < nearTol;
                         const float moveLen = Length(move);
+                        const float moveCap = std::max(15.0f * sc, 0.6f * len);
                         if (off && !inHole && !inVag)
                             logger::info("Anatomica bottoms: {} - in {} the schlong isn't in him (his hole {:.0f}% along it, {:.1f} off; a vagina's place {:.0f}% along, {:.1f} off): "
                                          "not penetration in this stage (feet, body, showing off) - left as he is",
                                          nm ? nm : "?", s.scene, t * 100.0f, lat, tv * 100.0f, latv);
-                        else if (off && moveLen > 15.0f * sc)
-                            logger::info("Anatomica bottoms: {} - in {} the move would be {:.1f} units - too far to be a fit, left as he is", nm ? nm : "?", s.scene, moveLen);
+                        else if (off && moveLen > moveCap)
+                            logger::info("Anatomica bottoms: {} - in {} the move would be {:.1f} units (most {:.1f} for this schlong) - too far to be a fit, left as he is", nm ? nm : "?", s.scene, moveLen, moveCap);
                         else if (!off) logger::info("Anatomica bottoms: {} - lines up already in {} (hole {:.0f}% along the schlong, {:.1f} off its line; the full move would be {:.1f},{:.1f},{:.1f})",
                                                nm ? nm : "?", s.scene, t * 100.0f, lat, move.x, move.y, move.z);
                         else {
