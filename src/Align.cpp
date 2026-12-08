@@ -101,6 +101,7 @@ namespace {
         std::string alignDone;           // the scene his OStim alignment was already moved for
         RE::NiPoint3 fitSum{};           // 2.5z: measuring how he lines up with his partner's schlong over the first seconds
         float tSum = 0.0f, latSum = 0.0f; bool fitBeast = false;   // 2.6p: measured along a beast form's penis
+        float tvSum = 0.0f, latvSum = 0.0f, lenSum = 0.0f;         // 2.7.2: the same for where a vagina would be; the schlong's length
         int fitN = 0;
         double fitStart = -1.0;
         std::string fitScene;
@@ -215,12 +216,15 @@ namespace {
     // where his hole is along the partner's schlong (t: 0 = at the base, 1 = at the tip; lat = how far off its line), and
     // the move that puts his hole kTarget of the way along it
     constexpr float kTarget = 0.45f;
-    struct Fit { RE::Actor* partner = nullptr; RE::NiPoint3 corr{}; float t = 0.0f, lat = 0.0f; bool beast = false; };
+    struct Fit { RE::Actor* partner = nullptr; RE::NiPoint3 corr{}; float t = 0.0f, lat = 0.0f; bool beast = false;
+                float tv = 0.0f, latv = 0.0f, len = 0.0f;   // 2.7.2: where a woman's vagina would be on him, along the same schlong; its length
+    };
     bool Measure(RE::Actor* a, bool man, const std::vector<RE::Actor*>& all, Fit& f) {
         auto* root = a->Get3D(false);
         auto* pel = root ? root->GetObjectByName(RE::BSFixedString("NPC Pelvis [Pelv]")) : nullptr;
         if (!pel) return false;
         const RE::NiPoint3 hole = Add(pel->world.translate, Rot(pel->world.rotate, Mul(man ? kAnusMan : kAnusWoman, pel->world.scale)));
+        const RE::NiPoint3 vag = Add(pel->world.translate, Rot(pel->world.rotate, Mul(kVagina, pel->world.scale)));
         float best = 1e9f;
         for (auto* o : all) {
             if (!o || o == a || o->GetPosition().GetDistance(a->GetPosition()) > 150.0f) continue;
@@ -255,7 +259,9 @@ namespace {
             const float score = lat + (t < -0.3f ? (-0.3f - t) * L : 0.0f) + (t > 1.6f ? (t - 1.6f) * L : 0.0f);
             if (score >= best) continue;
             best = score;
-            f.partner = o; f.t = t; f.lat = lat; f.beast = beastO && b && std::string_view(b->name.c_str() ? b->name.c_str() : "").find("Genitals") == std::string_view::npos;
+            f.partner = o; f.t = t; f.lat = lat; f.len = L;
+            { const RE::NiPoint3 rv = Sub(vag, b->world.translate); const float av = Dot3(rv, ax); f.tv = av / L; f.latv = Length(Sub(rv, Mul(ax, av))); }
+            f.beast = beastO && b && std::string_view(b->name.c_str() ? b->name.c_str() : "").find("Genitals") == std::string_view::npos;
             // 2.6s: the whole move for a beast too (2.6p only slid him along it, thinking a beast's bones sat off the mesh's
             // line - they don't: a werewolf's WWD bones run within a unit of its middle, and he was left 6 units to the side)
             f.corr = Sub(Add(b->world.translate, Mul(ax, kTarget * L)), hole);
@@ -395,10 +401,11 @@ namespace Align {
                 // base past it, or well off its line) move his OStim alignment so it sits kTarget of the way along
                 const bool canMove = g.move && taken && (man || futaOk) && !s.scene.empty() && s.alignDone != s.scene;
                 if (canMove) {
-                    if (s.fitScene != s.scene) { s.fitScene = s.scene; s.fitSum = {}; s.tSum = s.latSum = 0.0f; s.fitN = 0; s.fitStart = now; }
+                    if (s.fitScene != s.scene) { s.fitScene = s.scene; s.fitSum = {}; s.tSum = s.latSum = 0.0f; s.tvSum = s.latvSum = s.lenSum = 0.0f; s.fitN = 0; s.fitStart = now; }
                     Fit f;
                     if (now - s.fitStart > 0.6 && Measure(a, man, all, f)) {
                         s.fitSum = Add(s.fitSum, f.corr); s.tSum += f.t; s.latSum += f.lat; ++s.fitN; s.fitBeast = f.beast;
+                        s.tvSum += f.tv; s.latvSum += f.latv; s.lenSum += f.len;
                     }
                     if (now - s.fitStart > 2.6 && s.fitN >= 8) {
                         s.alignDone = s.scene;
@@ -409,7 +416,23 @@ namespace Align {
                         // 2.6t: a beast partner: closer to the line than a man (1 unit; 2.6s let 2.4 off pass), and his own lift
                         if (s.fitBeast) move.z += g.beastLift;
                         const bool off = t < 0.15f || t > 1.1f || lat > (s.fitBeast ? 1.0f : 1.5f) || (s.fitBeast && std::abs(g.beastLift) > 0.05f);
-                        if (!off) logger::info("Anatomica bottoms: {} - lines up already in {} (hole {:.0f}% along the schlong, {:.1f} off its line; the full move would be {:.1f},{:.1f},{:.1f})",
+                        // 2.7.2: only when the animation really puts the schlong IN him - in his own hole, or where a woman's vagina
+                        // would be (a scene made for a woman: that's the move this is for). Not when it is between his feet, along
+                        // his body, held up against him or shown off - packs tag such stages as vaginal too (a horse footjob scene
+                        // moved him 69 units). Its tip must reach past the hole, and the hole be near its line.
+                        const float tv = s.tvSum * inv, latv = s.latvSum * inv, len = s.lenSum * inv;
+                        const float sc = std::max(0.5f, a->GetScale());
+                        const float nearTol = std::max(3.0f * sc, 0.15f * len);           // (a horse's is long: a little more room)
+                        const bool inHole = t > -0.3f && t < 1.05f && lat < nearTol;
+                        const bool inVag = tv > -0.3f && tv < 1.05f && latv < nearTol;
+                        const float moveLen = Length(move);
+                        if (off && !inHole && !inVag)
+                            logger::info("Anatomica bottoms: {} - in {} the schlong isn't in him (his hole {:.0f}% along it, {:.1f} off; a vagina's place {:.0f}% along, {:.1f} off): "
+                                         "not penetration in this stage (feet, body, showing off) - left as he is",
+                                         nm ? nm : "?", s.scene, t * 100.0f, lat, tv * 100.0f, latv);
+                        else if (off && moveLen > 15.0f * sc)
+                            logger::info("Anatomica bottoms: {} - in {} the move would be {:.1f} units - too far to be a fit, left as he is", nm ? nm : "?", s.scene, moveLen);
+                        else if (!off) logger::info("Anatomica bottoms: {} - lines up already in {} (hole {:.0f}% along the schlong, {:.1f} off its line; the full move would be {:.1f},{:.1f},{:.1f})",
                                                nm ? nm : "?", s.scene, t * 100.0f, lat, move.x, move.y, move.z);
                         else {
                             AlignLoad();
