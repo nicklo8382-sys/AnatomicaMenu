@@ -1567,7 +1567,7 @@ namespace {
             // settling near you: every tick. Further off, or no one near: every slowEvery (a scene starting is found
             // within that, then he is on the fast tick). Far away with nothing going on: not at all.
             const auto ppos = player->GetPosition();
-            const float fast = std::max(g_perf.fast, 90.0f), nearR = std::max(g_perf.near, fast);
+            const float fast = std::max(g_perf.fast, 90.0f), nearR = std::max(g_perf.slowWithin, fast);
             for (auto* a : all) {
                 const auto* npc = a->GetActorBase();
                 if (!npc || npc->GetSex() != RE::SEX::kMale || a->IsDead()) continue;
@@ -1847,8 +1847,8 @@ namespace Engine {
                  "Scenes put the two right on top of each other, so a few metres is plenty.");
         }
         {
-            float m = p.near / 70.0f;
-            if (Tr::SliderFloat("Slow updates: within", &m, 3.0f, 57.0f, "%.0f m of you")) { p.near = std::max(m * 70.0f, p.fast); ch = true; }
+            float m = p.slowWithin / 70.0f;
+            if (Tr::SliderFloat("Slow updates: within", &m, 3.0f, 57.0f, "%.0f m of you")) { p.slowWithin = std::max(m * 70.0f, p.fast); ch = true; }
             help("Men this close to you with no one near them are checked at the slow rate below; further away they are left "
                  "alone (a gape still closing keeps closing, at the slow rate).");
         }

@@ -856,7 +856,7 @@ namespace {
             {   // 2.7.2 performance
                 auto& p = Engine::Perf();
                 p.fast = std::clamp(GetF(ini, "Performance", "FastWithin", p.fast), 90.0f, 700.0f);
-                p.near = std::clamp(GetF(ini, "Performance", "SlowWithin", p.near), 200.0f, 4000.0f);
+                p.slowWithin = std::clamp(GetF(ini, "Performance", "SlowWithin", p.slowWithin), 200.0f, 4000.0f);
                 p.slowEvery = std::clamp(GetF(ini, "Performance", "SlowEvery", p.slowEvery), 0.2f, 2.0f);
                 p.dressed = ini.GetBoolValue("Performance", "DressedSlow", p.dressed);
                 p.rebuilds = std::clamp(static_cast<int>(ini.GetLongValue("Performance", "RebuildsPerTick", p.rebuilds)), 0, 8);
@@ -1010,7 +1010,7 @@ namespace {
         {   // 2.7.2 performance
             const auto& p = Engine::Perf();
             ini.SetDoubleValue("Performance", "FastWithin", p.fast);
-            ini.SetDoubleValue("Performance", "SlowWithin", p.near);
+            ini.SetDoubleValue("Performance", "SlowWithin", p.slowWithin);
             ini.SetDoubleValue("Performance", "SlowEvery", p.slowEvery);
             ini.SetBoolValue("Performance", "DressedSlow", p.dressed);
             ini.SetLongValue("Performance", "RebuildsPerTick", p.rebuilds);

@@ -37,7 +37,7 @@ namespace Engine {
     // 2.7.2 performance (General page): who is looked at how often, body rebuilds per tick, the colour pass, a timing line
     struct PerfSettings {
         float fast = 200.0f;        // someone this close to him (units): every tick
-        float near = 1500.0f;       // this close to you: the slow tick; further (and nothing going on): left alone
+        float slowWithin = 1500.0f;      // this close to you: the slow tick; further (and nothing going on): left alone
         float slowEvery = 0.5f;     // the slow tick (s)
         bool dressed = true;        // still dressed: slow tick even with someone close
         int rebuilds = 2;           // body rebuilds per tick for men not being taken (0 = all at once)
