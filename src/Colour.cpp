@@ -853,6 +853,17 @@ namespace {
             g.enabled = ini.GetBoolValue("Colour", "Enabled", g.enabled);
             g.interval = GetF(ini, "Colour", "Interval", g.interval);
             g.radius = GetF(ini, "Colour", "Radius", g.radius);
+            {   // 2.7.2 performance
+                auto& p = Engine::Perf();
+                p.fast = std::clamp(GetF(ini, "Performance", "FastWithin", p.fast), 90.0f, 700.0f);
+                p.near = std::clamp(GetF(ini, "Performance", "SlowWithin", p.near), 200.0f, 4000.0f);
+                p.slowEvery = std::clamp(GetF(ini, "Performance", "SlowEvery", p.slowEvery), 0.2f, 2.0f);
+                p.dressed = ini.GetBoolValue("Performance", "DressedSlow", p.dressed);
+                p.rebuilds = std::clamp(static_cast<int>(ini.GetLongValue("Performance", "RebuildsPerTick", p.rebuilds)), 0, 8);
+                p.colourSmart = ini.GetBoolValue("Performance", "ColourOnChange", p.colourSmart);
+                p.colourFull = std::clamp(GetF(ini, "Performance", "ColourAll", p.colourFull), 30.0f, 600.0f);
+                p.log = ini.GetBoolValue("Performance", "TimingLog", p.log);
+            }
             g.loadDelay = GetF(ini, "Colour", "LoadDelay", g.loadDelay);
             g.scope = static_cast<int>(ini.GetLongValue("Colour", "Scope", g.scope));
             g.method = static_cast<int>(ini.GetLongValue("Colour", "Method", g.method));
@@ -996,6 +1007,17 @@ namespace {
         ini.SetBoolValue("Colour", "Enabled", g.enabled);
         ini.SetDoubleValue("Colour", "Interval", g.interval);
         ini.SetDoubleValue("Colour", "Radius", g.radius);
+        {   // 2.7.2 performance
+            const auto& p = Engine::Perf();
+            ini.SetDoubleValue("Performance", "FastWithin", p.fast);
+            ini.SetDoubleValue("Performance", "SlowWithin", p.near);
+            ini.SetDoubleValue("Performance", "SlowEvery", p.slowEvery);
+            ini.SetBoolValue("Performance", "DressedSlow", p.dressed);
+            ini.SetLongValue("Performance", "RebuildsPerTick", p.rebuilds);
+            ini.SetBoolValue("Performance", "ColourOnChange", p.colourSmart);
+            ini.SetDoubleValue("Performance", "ColourAll", p.colourFull);
+            ini.SetBoolValue("Performance", "TimingLog", p.log);
+        }
         ini.SetDoubleValue("Colour", "LoadDelay", g.loadDelay);
         ini.SetLongValue("Colour", "Scope", g.scope);
         ini.SetLongValue("Colour", "Method", g.method);
@@ -2806,6 +2828,7 @@ namespace Colour {
         }
 
         }
+        changed |= Engine::PerfSection();   // 2.7.2
         ImGuiMCP::Spacing();
         if (ConfirmButton("Reset general settings")) {
             g.loadDelay = Settings{}.loadDelay;

@@ -83,15 +83,45 @@ namespace {
 
     RE::NiAVObject* Node(RE::NiAVObject* root, const char* n) { return root ? root->GetObjectByName(RE::BSFixedString(n)) : nullptr; }
 
+    // 2.7.2 performance: the bones the gape tick reads for every man, every tick, remembered instead of searched for
+    // through his whole skeleton each time (a search walks every node of him - a few hundred - per bone).
+    // Only for the gape tick (main thread, under g_mx): the per-frame steering keeps the plain search.
+    // A remembered bone is used only while it still hangs under the same skeleton; looked up again every 5 s at most.
+    struct NodeKey { const void* r; const char* n; bool operator==(const NodeKey&) const = default; };
+    struct NodeKeyH { std::size_t operator()(const NodeKey& k) const { return std::hash<const void*>()(k.r) ^ (std::hash<const void*>()(k.n) * 31u); } };
+    struct NodeMem { RE::NiPointer<RE::NiAVObject> root, obj; double at = -100.0; };
+    std::unordered_map<NodeKey, NodeMem, NodeKeyH> g_nodes;
+    double g_nodesNow = 0.0, g_nodesPruned = 0.0;
+    RE::NiAVObject* NodeC(RE::NiAVObject* root, const char* n) {
+        if (!root) return nullptr;
+        auto& m = g_nodes[NodeKey{root, n}];
+        if (m.root.get() == root && g_nodesNow - m.at < 5.0) {
+            if (!m.obj) return nullptr;   // not on him (looked lately)
+            if (m.obj.get() == root) return root;
+            for (auto* p = m.obj->parent; p; p = p->parent)
+                if (p == root) return m.obj.get();
+        }
+        m.root = RE::NiPointer<RE::NiAVObject>(root);
+        m.obj = RE::NiPointer<RE::NiAVObject>(root->GetObjectByName(RE::BSFixedString(n)));
+        m.at = g_nodesNow;
+        return m.obj.get();
+    }
+    void PruneNodes() {   // let go of skeletons that are gone (3D unloaded / rebuilt)
+        if (g_nodesNow - g_nodesPruned < 5.0) return;
+        g_nodesPruned = g_nodesNow;
+        for (auto it = g_nodes.begin(); it != g_nodes.end();)
+            if (g_nodesNow - it->second.at > 6.0) it = g_nodes.erase(it); else ++it;
+    }
+
     // the canal entrance of this man, from bones rigid with his pelvis
     struct Canal { bool ok = false; V h, a; float sc = 1.0f; V pelvis; V x, u, f; };
     Canal CanalOf(RE::Actor* act) {
         Canal c;
         auto* root = act->Get3D(false);
-        auto* p = Node(root, "NPC Pelvis [Pelv]");
-        auto* l = Node(root, "NPC L Thigh [LThg]");
-        auto* r = Node(root, "NPC R Thigh [RThg]");
-        auto* s = Node(root, "NPC Spine [Spn0]");
+        auto* p = NodeC(root, "NPC Pelvis [Pelv]");
+        auto* l = NodeC(root, "NPC L Thigh [LThg]");
+        auto* r = NodeC(root, "NPC R Thigh [RThg]");
+        auto* s = NodeC(root, "NPC Spine [Spn0]");
         if (!p || !l || !r || !s) return c;
         const V P = p->world.translate, L = l->world.translate, R = r->world.translate, S = s->world.translate;
         V x = R - L;
@@ -119,7 +149,7 @@ namespace {
         const V up = c.u * 0.586230f + c.f * -0.810145f;   // the mesh's up (0,0,1) in that frame
         float sum = 0.0f; int n = 0;
         for (auto [t, k] : {std::pair{"NPC L Thigh [LThg]", "NPC L Calf [LClf]"}, std::pair{"NPC R Thigh [RThg]", "NPC R Calf [RClf]"}}) {
-            auto* tn = Node(root, t); auto* kn = Node(root, k);
+            auto* tn = NodeC(root, t); auto* kn = NodeC(root, k);
             if (!tn || !kn) continue;
             V d = V(kn->world.translate) - V(tn->world.translate);
             const float ld = Len(d);
@@ -160,8 +190,8 @@ namespace {
         Tip t;
         auto* root = o ? o->Get3D(false) : nullptr;
         const auto bones = ShaftBones(o, root);
-        auto* g6 = Node(root, bones[bones.size() - 1]);
-        auto* g5 = Node(root, bones[bones.size() - 2]);
+        auto* g6 = NodeC(root, bones[bones.size() - 1]);
+        auto* g5 = NodeC(root, bones[bones.size() - 2]);
         if (!g6 || !g5) return t;
         V d = V(g6->world.translate) - V(g5->world.translate);
         const float ld = Len(d);
@@ -181,7 +211,7 @@ namespace {
         const float nearT = -3.0f * c.sc, nr2 = r2 * 2.6f;   // ~1.6x the radius, up to 3 units in front of the hole
         int best = 0;
         for (auto* nm : kGen) {
-            auto* n = Node(root, nm);
+            auto* n = NodeC(root, nm);
             if (!n) continue;
             const V v = V(n->world.translate) - c.h;
             const float t = Dot(v, c.a);
@@ -468,6 +498,8 @@ namespace {
         float poutSent = -100.0f, canalSent = -100.0f, bulgeSent[kNB];
         St() { std::fill(std::begin(bulgeSent), std::end(bulgeSent), -100.0f); }
         double testBulge = 0.0; int testShape = 1;   // Testing page: show the bulge
+        double busyAt = -100.0;                  // 2.7.2: last time anything was going on with him (taken, gaping, bulging, settling)
+        float acc = 0.0f;                        // 2.7.2: time saved up while he is on the slow tick
     };
     std::mutex g_mx;
     std::unordered_map<RE::FormID, St> g_st;
@@ -479,6 +511,31 @@ namespace {
     std::string g_lastDeep;                                      // 2.5s: the last super deep roll (During sex page)
     std::atomic<bool> g_queued{false};
     double g_last = 0.0, g_lastCol = 0.0;
+
+    // ---- 2.7.2 performance (General page)
+    Engine::PerfSettings g_perf;
+    // body rebuilds asked this tick: one per man however many morphs changed, the man being taken straight away,
+    // everyone else a few per tick, nearest first (a man waiting moves up)
+    std::mutex g_rbMx;
+    struct RbWant { bool urgent = false; double since = 0.0; };
+    std::unordered_map<RE::FormID, RbWant> g_rb;
+    void Rebuild(RE::Actor* a, bool urgent) {
+        if (!a || !g_morph) return;
+        std::lock_guard l(g_rbMx);
+        auto [it, fresh] = g_rb.try_emplace(a->GetFormID());
+        if (fresh) it->second.since = Now();
+        it->second.urgent |= urgent;
+    }
+    // what the minute's timing line says
+    struct PerfStat {
+        double from = 0.0, ms = 0.0, msMax = 0.0; int ticks = 0;
+        long fast = 0, slow = 0, slowRan = 0, off = 0;
+        long rb = 0, rbQueued = 0; double rbWait = 0.0;
+        long colLooked = 0, colDone = 0, colSkipped = 0;
+    } g_ps;
+    // colour pass: what each man was last given
+    struct ColMem { std::vector<std::int32_t> v; bool exposed = false; const void* root = nullptr; double at = -100.0; };
+    std::unordered_map<RE::FormID, ColMem> g_colMem;
 
     float Smooth(float x) { x = std::clamp(x, 0.0f, 1.0f); return x * x * (3.0f - 2.0f * x); }
 
@@ -944,7 +1001,13 @@ namespace {
             for (int i = 0; i < kNB; ++i) send(BulgeNames()[i].c_str(), s.bulge[i], s.bulgeSent[i]);
             { std::lock_guard gl(g_gapeMx); g_during[act->GetFormID()] = {tip.ok ? tip.depth : -100.0f, s.canal, s.ringPos, -1.0f, s.held}; }
         }
-        if (update && g_morph) g_morph->UpdateModelWeight(act, false);
+        {   // 2.7.2: anything going on with him (the tick keeps him on the fast tick while there is)
+            bool busy = partner || atEntrance || s.inScene || update || s.dil > 0.0f || s.donut > 0.0f || s.canal > 0.001f ||
+                        std::abs(s.ringPos) > 0.001f || s.beastHole > 0.0f || now < s.testBulge;
+            for (float b : s.bulge) if (b > 0.001f) { busy = true; break; }
+            if (busy) s.busyAt = now;
+        }
+        if (update) Rebuild(act, partner != nullptr || atEntrance || s.inScene);
     }
 
     // ---- RaceMenu node overrides
@@ -1096,17 +1159,17 @@ namespace {
         const float was = it == g_ringSwell.end() ? -1.0f : it->second;
         if (was >= 0.0f && std::abs(v - was) < 0.01f) return;   // (the first time each session it is always sent)
         SetMorph(a, "Anatomica Ring", "AnatomicaSwell", v);
-        g_morph->UpdateModelWeight(a, false);
+        Rebuild(a, false);
         g_ringSwell[a->GetFormID()] = v;
     }
 
     // what the script's ColourOne did, for one man
-    void ColourOne(RE::Actor* a) {
+    void ColourOne(RE::Actor* a, const std::vector<std::int32_t>* pre = nullptr) {
         auto* root = a->Get3D(false);
-        if (!root || !Node(root, "3BA_AnusRim")) return;
+        if (!root || !NodeC(root, "3BA_AnusRim")) return;
         const auto* npc = a->GetActorBase();
         if (!npc || npc->GetSex() != RE::SEX::kMale) return;
-        const std::vector<std::int32_t> v = Colour::LookNow(a);
+        const std::vector<std::int32_t> v = pre ? *pre : Colour::LookNow(a);
         if (v.size() < 6) return;
         bool model = false;
         // texture of the rim
@@ -1139,7 +1202,7 @@ namespace {
             if (std::abs(nl - lv) > 0.002f) { SetMorph(a, "Anatomica Gape", "AnatomicaLoose", nl); model = true; }
             if (nl > 0.0f && gt - lt > 0.04f) SetMorph(a, "AGLooseT", K, gt);
         }
-        if (model && g_morph) g_morph->UpdateModelWeight(a, false);
+        if (model) Rebuild(a, false);
         // RaceMenu skin-blend ring
         if (v[2] != -2) BlendOne(a, v[2], v[3], v.size() > 6 ? v[6] : -1);
     }
@@ -1496,35 +1559,128 @@ namespace {
                 if (p && p.get() != player && p->Is3DLoaded()) all.push_back(p.get());
                 if (all.size() > 80) break;
             }
+        const auto t0 = std::chrono::steady_clock::now();
         std::lock_guard lk(g_mx);
+        g_nodesNow = now;
         if (on && g_morph) {
+            // 2.7.2: who gets looked at how often - a man with someone close (about to start, or at it), or still gaping /
+            // settling near you: every tick. Further off, or no one near: every slowEvery (a scene starting is found
+            // within that, then he is on the fast tick). Far away with nothing going on: not at all.
+            const auto ppos = player->GetPosition();
+            const float fast = std::max(g_perf.fast, 90.0f), nearR = std::max(g_perf.near, fast);
             for (auto* a : all) {
                 const auto* npc = a->GetActorBase();
                 if (!npc || npc->GetSex() != RE::SEX::kMale || a->IsDead()) continue;
                 if (!Allowed(a, player)) continue;
-                if (a != player && a->GetPosition().GetDistance(player->GetPosition()) > 4000.0f) continue;
+                const float dp = a == player ? 0.0f : a->GetPosition().GetDistance(ppos);
+                if (dp > 4000.0f) continue;
+                St& s = g_st[a->GetFormID()];
+                const bool busy = !s.init || now - s.busyAt < 3.0 || now - s.worked < 30.0 || now < s.testBulge;
+                bool close = false;
+                {
+                    const auto pos = a->GetPosition();
+                    for (auto* o : all)
+                        if (o != a && o->GetPosition().GetDistance(pos) <= fast) { close = true; break; }
+                }
+                if (close && !busy && g_perf.dressed && !Extras::Exposed(a)) close = false;   // still dressed: nothing can start yet
+                const int tier = (close || (busy && dp <= nearR)) ? 0 : (dp <= nearR || busy) ? 1 : 2;
+                if (tier == 2) { s.acc = 0.0f; ++g_ps.off; continue; }
+                if (tier == 1) {
+                    ++g_ps.slow;
+                    s.acc += dt;
+                    if (s.acc < std::max(g_perf.slowEvery, 0.1f)) continue;
+                    ++g_ps.slowRan;
+                } else ++g_ps.fast;
+                const float step = std::min(s.acc > 0.0f && tier == 1 ? s.acc : dt + s.acc, 1.0f);
+                s.acc = 0.0f;
                 Virgin::Watch(a);   // virgin or not: known (and OVirginity asked) before anything happens
-                Process(a, g_st[a->GetFormID()], dt, now, all, player);
+                Process(a, s, step, now, all, player);
             }
         }
+        PruneNodes();
         Align::Tick(all, dt, now);   // 2.5v: male / futa bottoms in vaginal animations, the bottom's schlong in PPA
         Mu::Tick(all, now);          // 2.5v: MuDynamicNormalMap updates when the bulge / gape has really changed
         Bridge::Tick(player, all);   // other mods: arousal, SkyrimNet (paces itself)
         // men out of reach: forget them (their morph stays as it is, saved by RaceMenu)
         for (auto it = g_st.begin(); it != g_st.end();) {
             auto* a = RE::TESForm::LookupByID<RE::Actor>(it->first);
-            if (!a || !a->Is3DLoaded()) { std::lock_guard gl(g_gapeMx); g_gape.erase(it->first); it = g_st.erase(it); }
+            if (!a || !a->Is3DLoaded()) { std::lock_guard gl(g_gapeMx); g_gape.erase(it->first); g_colMem.erase(it->first); it = g_st.erase(it); }
             else ++it;
         }
         // the colour pass (everything through RaceMenu's interface; or, with an older RaceMenu, just the ring here)
         if (now - g_lastCol > std::max(Colour::Interval(), 1.0f)) {
             g_lastCol = now;
             const bool full = g_ovr && g_ovl;
-            if (full) ColourOne(player); else { RingOne(player); InnerOne(player); }
-            RingSwellOne(player);
+            // 2.7.2: a man still dressed is looked at again once he undresses (or every colourFull s); one showing only
+            // when his look changed (or every colourFull s - healing looseness, an outfit change rebuilding him)
+            auto one = [&](RE::Actor* a) {
+                if (!a) return;
+                if (!full) { RingOne(a); InnerOne(a); RingSwellOne(a); return; }
+                if (!g_perf.colourSmart) { ColourOne(a); RingSwellOne(a); ++g_ps.colDone; return; }
+                ++g_ps.colLooked;
+                auto& m = g_colMem[a->GetFormID()];
+                const bool ex = Extras::Exposed(a);
+                const void* root = a->Get3D(false);
+                // dressed: only when he undresses or his body is rebuilt (an outfit change); showing: on a change, and
+                // every colourFull s anyway (looseness heals over game days - nothing in a hurry)
+                const bool rebuilt = m.root != root || ex != m.exposed || m.at < 0.0;
+                if (!ex && !rebuilt) { ++g_ps.colSkipped; return; }
+                const bool stale = rebuilt || now - m.at > std::max(g_perf.colourFull, 10.0f);
+                std::vector<std::int32_t> v = Colour::LookNow(a);
+                if (!stale && v == m.v) { RingSwellOne(a); ++g_ps.colSkipped; return; }
+                m.v = v; m.exposed = ex; m.root = root; m.at = now;
+                ColourOne(a, &v);
+                RingSwellOne(a);
+                ++g_ps.colDone;
+            };
+            one(player);
             const auto men = Colour::Men();
-            for (auto* a : men) { if (full) ColourOne(a); else { RingOne(a); InnerOne(a); } RingSwellOne(a); }
+            for (auto* a : men) one(a);
             SoftButt::Tick(player, men);   // Jiggle page: the SMP soft butt on the men chosen (off by default)
+        }
+        // 2.7.2: the body rebuilds asked this tick - the man being taken (and you) now, the rest a few per tick
+        {
+            std::vector<std::pair<float, RE::Actor*>> later;
+            std::vector<RE::Actor*> nowList;
+            {
+                std::lock_guard l(g_rbMx);
+                const auto ppos = player->GetPosition();
+                for (auto it = g_rb.begin(); it != g_rb.end();) {
+                    auto* a = RE::TESForm::LookupByID<RE::Actor>(it->first);
+                    if (!a || !a->Is3DLoaded()) { it = g_rb.erase(it); continue; }
+                    if (it->second.urgent || a == player || g_perf.rebuilds <= 0) { nowList.push_back(a); g_ps.rbWait = std::max(g_ps.rbWait, now - it->second.since); it = g_rb.erase(it); continue; }
+                    later.emplace_back(a->GetPosition().GetDistance(ppos) - static_cast<float>(now - it->second.since) * 3000.0f, a);
+                    ++it;
+                }
+                std::sort(later.begin(), later.end(), [](auto& x, auto& y) { return x.first < y.first; });
+                const std::size_t n = std::min<std::size_t>(later.size(), static_cast<std::size_t>(std::max(g_perf.rebuilds, 0)));
+                for (std::size_t i = 0; i < n; ++i) {
+                    auto f = g_rb.find(later[i].second->GetFormID());
+                    if (f != g_rb.end()) { g_ps.rbWait = std::max(g_ps.rbWait, now - f->second.since); g_rb.erase(f); }
+                    nowList.push_back(later[i].second);
+                }
+                g_ps.rbQueued += static_cast<long>(later.size() - n);
+            }
+            for (auto* a : nowList) g_morph->UpdateModelWeight(a, false);
+            g_ps.rb += static_cast<long>(nowList.size());
+        }
+        // 2.7.2: the timing line (General page)
+        {
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            if (g_ps.from <= 0.0) g_ps.from = now;
+            g_ps.ms += ms; g_ps.msMax = std::max(g_ps.msMax, ms); ++g_ps.ticks;
+            if (now - g_ps.from >= 60.0) {
+                if (g_perf.log && g_ps.ticks > 0) {
+                    const double t = static_cast<double>(g_ps.ticks);
+                    logger::info("Anatomica timing (last {:.0f} s): tick {:.2f} ms on average, {:.2f} ms at most ({} ticks) | men per tick: "
+                                 "{:.1f} fast, {:.1f} slow ({} slow checks), {:.1f} left alone | body rebuilds {} ({} waits, longest {:.2f} s) | "
+                                 "colour: {} looked at, {} applied, {} unchanged / dressed",
+                                 now - g_ps.from, g_ps.ms / t, g_ps.msMax, g_ps.ticks, g_ps.fast / t, g_ps.slow / t, g_ps.slowRan, g_ps.off / t,
+                                 g_ps.rb, g_ps.rbQueued, g_ps.rbWait, g_ps.colLooked, g_ps.colDone, g_ps.colSkipped);
+                }
+                g_ps = PerfStat{};
+                g_ps.from = now;
+            }
         }
     }
 
@@ -1656,11 +1812,72 @@ namespace Engine {
         g_ringDone.clear();
         g_ringSwell.clear();
         g_innerSent.clear();   // the inside is sent again once (its overrides are kept with the save)
+        g_nodes.clear();
+        g_colMem.clear();
+        { std::lock_guard l(g_rbMx); g_rb.clear(); }
         { std::lock_guard gl(g_gapeMx); g_gape.clear(); g_during.clear(); }
         g_last = 0.0; g_lastCol = 0.0;
     }
 
     int Mode() { return g_morph ? ((g_ovr && g_ovl) ? 3 : 1) : 0; }
+
+    PerfSettings& Perf() { return g_perf; }
+    bool PerfSection() {
+        auto help = [](const char* t) {
+            ImGuiMCP::SameLine();
+            Tr::TextDisabled("(?)");
+            if (ImGuiMCP::IsItemHovered()) {
+                ImGuiMCP::BeginTooltip();
+                ImGuiMCP::PushTextWrapPos(ImGuiMCP::GetFontSize() * 30.0f);
+                Tr::TextUnformatted(t);
+                ImGuiMCP::PopTextWrapPos();
+                ImGuiMCP::EndTooltip();
+            }
+        };
+        if (!Tr::CollapsingHeader("Performance###anperf")) return false;
+        bool ch = false;
+        auto& p = g_perf;
+        Tr::TextWrapped("How much work Anatomica does for the men around you. The men close to someone get the fast "
+                        "updates, men a little further away slow ones, and men far away none - unless something is still "
+                        "going on with them (a gape closing, a bulge settling).");
+        {
+            float m = p.fast / 70.0f;
+            if (Tr::SliderFloat("Fast updates: someone within", &m, 1.3f, 10.0f, "%.1f m")) { p.fast = m * 70.0f; ch = true; }
+            help("A man with anyone this close to him is checked every 0.08 s (a scene starting, going on, or about to). "
+                 "Scenes put the two right on top of each other, so a few metres is plenty.");
+        }
+        {
+            float m = p.near / 70.0f;
+            if (Tr::SliderFloat("Slow updates: within", &m, 3.0f, 57.0f, "%.0f m of you")) { p.near = std::max(m * 70.0f, p.fast); ch = true; }
+            help("Men this close to you with no one near them are checked at the slow rate below; further away they are left "
+                 "alone (a gape still closing keeps closing, at the slow rate).");
+        }
+        ch |= Tr::SliderFloat("Slow update every", &p.slowEvery, 0.2f, 2.0f, "%.1f s");
+        help("A scene starting with a man on the slow updates is noticed within this long, then he is on the fast ones.");
+        ch |= Tr::Checkbox("Dressed men: slow updates", &p.dressed);
+        help("A man still wearing body armour or clothes can't be taken yet, so someone standing next to him doesn't put "
+             "him on the fast updates. Revealing armour (Extras) counts as undressed.");
+        ch |= Tr::SliderInt("Body rebuilds per tick", &p.rebuilds, 0, 8, p.rebuilds == 0 ? "all at once" : "%d");
+        help("Every gape / bulge change has RaceMenu rebuild that man's body. The man being taken (and you) always get "
+             "theirs straight away; everyone else this many per tick, nearest first. 0 = everyone straight away (as before).");
+        ch |= Tr::Checkbox("Colour pass: only men showing, only when it changes", &p.colourSmart);
+        help("Dressed men are skipped until they undress; a man whose look hasn't changed isn't sent it again.");
+        if (p.colourSmart) {
+            ImGuiMCP::Indent();
+            {
+                float mn = p.colourFull / 60.0f;
+                if (Tr::SliderFloat("Men showing: looked at again every", &mn, 0.5f, 10.0f, "%.1f min")) { p.colourFull = mn * 60.0f; ch = true; }
+            }
+            help("Only for what changes slowly (looseness healing over game days). Changes from sex, an outfit change or "
+                 "undressing are picked up straight away anyway; dressed men aren't looked at again until they undress.");
+            ImGuiMCP::Unindent();
+        }
+        ch |= Tr::Checkbox("Timing line in the log once a minute", &p.log);
+        help("AnatomicaMenu.log: how long Anatomica's update takes, how many men got fast / slow / no updates, body "
+             "rebuilds and the colour pass.");
+        if (Tr::Button("Performance defaults")) { p = PerfSettings{}; ch = true; }
+        return ch;
+    }
 
     void RegisterFuncs(RE::BSScript::IVirtualMachine* vm) {
         vm->RegisterFunction("EngineMode"sv, "AnatomicaNative"sv, EngineModeNative);

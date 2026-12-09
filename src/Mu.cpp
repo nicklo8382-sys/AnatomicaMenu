@@ -167,11 +167,19 @@ namespace Mu {
                         "Anatomica: MuDynamicNormalMap found - its recommended settings are on the Integrations page."))), cb);
                 }
         }
+        // 2.7.2: looked at 4 times a second (not every tick), and only men MuDynamicNormalMap rebuilds at all (its
+        // UpdateDistance) - unless one is already waiting for his last update
+        static double lastLook = 0.0;
+        if (now - lastLook < 0.25) return;
+        lastLook = now;
+        auto* player = RE::PlayerCharacter::GetSingleton();
         for (auto* a : all) {
             if (!a || !a->Is3DLoaded()) continue;
             const auto* npc = a->GetActorBase();
             if (!npc || npc->GetSex() != RE::SEX::kMale) continue;
-            if (Size::IsCreatureActor(a)) continue;   // 2.5x: creatures (no HIMBO body: MuDynamicNormalMap says "no valid geometry")
+            if (Size::IsCreatureActor(a)) continue;   // 2.5x: no HIMBO body (MuDynamicNormalMap says "no valid geometry")
+            if (g_distance > 0 && player && a != player && !g_st.contains(a->GetFormID()) &&
+                a->GetPosition().GetDistance(player->GetPosition()) > static_cast<float>(g_distance)) continue;
             const auto id = a->GetFormID();
             const auto b = Engine::BulgeOf(id);
             const float gp = Engine::GapeOf(id);

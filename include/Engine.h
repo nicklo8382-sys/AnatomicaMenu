@@ -34,6 +34,19 @@ namespace Engine {
     void CumOverlay(RE::Actor* a, int level, int col, float alpha);
     bool BondGlow(RE::Actor* a, float strength);  // 2.6j: a thrall's faint red skin glow (0 = off; false = no RaceMenu interface)
     bool BlushBoost(RE::Actor* a, float add);   // 2.6j: OBlush's face blush this much stronger (0 = back to its own); false = no OBlush blush on him   // 2.6i: cum overlay round his anus (0 = off, 1 film, 2 dripping)   // 2.6i: every body morph under this key, gone
+    // 2.7.2 performance (General page): who is looked at how often, body rebuilds per tick, the colour pass, a timing line
+    struct PerfSettings {
+        float fast = 200.0f;        // someone this close to him (units): every tick
+        float near = 1500.0f;       // this close to you: the slow tick; further (and nothing going on): left alone
+        float slowEvery = 0.5f;     // the slow tick (s)
+        bool dressed = true;        // still dressed: slow tick even with someone close
+        int rebuilds = 2;           // body rebuilds per tick for men not being taken (0 = all at once)
+        bool colourSmart = true;    // colour pass: only men showing, only on a change
+        float colourFull = 120.0f;  // ... men showing looked at again this often anyway (s); dressed men only when they undress
+        bool log = true;            // timing line in the log once a minute
+    };
+    PerfSettings& Perf();
+    bool PerfSection();                           // its menu section (true = changed)
     std::vector<RE::FormID> DuringIds();          // 2.6i: the men the During-sex update has seen this session
     float MorphSum(RE::Actor* a, const char* name);   // 2.5v: a body morph, all its keys added up   // 2.5v: a RaceMenu body morph (no model update)                    // the skin-blend ring is coloured here, straight on its material
 }
