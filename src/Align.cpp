@@ -100,7 +100,7 @@ namespace {
         double vagSince = -1.0;          // when the vaginal-scene move first wanted to start (pose settles first)
         std::string alignDone;           // the scene his OStim alignment was already moved for
         RE::NiPoint3 fitSum{};           // 2.5z: measuring how he lines up with his partner's schlong over the first seconds
-        float tSum = 0.0f, latSum = 0.0f; bool fitBeast = false;   // 2.6p: measured along a beast form's penis
+        float tSum = 0.0f, latSum = 0.0f; bool fitBeast = false; bool fitKnot = false;   // (2.7.3: fitKnot - his partner's schlong is knotted)   // 2.6p: measured along a beast form's penis
         float tvSum = 0.0f, latvSum = 0.0f, lenSum = 0.0f;         // 2.7.2: the same for where a vagina would be; the schlong's length
         int fitN = 0;
         double fitStart = -1.0;
@@ -404,7 +404,7 @@ namespace Align {
                     if (s.fitScene != s.scene) { s.fitScene = s.scene; s.fitSum = {}; s.tSum = s.latSum = 0.0f; s.tvSum = s.latvSum = s.lenSum = 0.0f; s.fitN = 0; s.fitStart = now; }
                     Fit f;
                     if (now - s.fitStart > 0.6 && Measure(a, man, all, f)) {
-                        s.fitSum = Add(s.fitSum, f.corr); s.tSum += f.t; s.latSum += f.lat; ++s.fitN; s.fitBeast = f.beast;
+                        s.fitSum = Add(s.fitSum, f.corr); s.tSum += f.t; s.latSum += f.lat; ++s.fitN; s.fitBeast = f.beast; s.fitKnot = f.partner && Size::ShapeKey(Size::Shape(f.partner)) == "knotted";
                         s.tvSum += f.tv; s.latvSum += f.latv; s.lenSum += f.len;
                     }
                     if (now - s.fitStart > 2.6 && s.fitN >= 8) {
@@ -429,7 +429,14 @@ namespace Align {
                         const bool inVag = tv > -0.3f && tv < 1.3f && latv < nearTol;
                         const float moveLen = Length(move);
                         const float moveCap = std::max(15.0f * sc, 0.6f * len);
-                        if (off && !inHole && !inVag)
+                        // 2.7.3: a knotted partner in to the base - his hole at the knot (the tie: in all the way, or turned
+                        // round tail to tail, where the schlong bends back and reads well off its own line). That is where the
+                        // animation means him to be: moved out to a third of the way along, he came off the knot
+                        const bool onKnot = s.fitKnot && t > -0.25f && t < 0.35f && lat < nearTol;
+                        if (off && onKnot)
+                            logger::info("Anatomica bottoms: {} - in {} he is on the knot (his hole {:.0f}% along the schlong, {:.1f} off its line) - left as he is",
+                                         nm ? nm : "?", s.scene, t * 100.0f, lat);
+                        else if (off && !inHole && !inVag)
                             logger::info("Anatomica bottoms: {} - in {} the schlong isn't in him (his hole {:.0f}% along it, {:.1f} off; a vagina's place {:.0f}% along, {:.1f} off): "
                                          "not penetration in this stage (feet, body, showing off) - left as he is",
                                          nm ? nm : "?", s.scene, t * 100.0f, lat, tv * 100.0f, latv);
