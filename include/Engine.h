@@ -49,6 +49,7 @@ namespace Engine {
         float colourFull = 120.0f;  // ... men showing looked at again this often anyway (s); dressed men only when they undress
         bool log = true;            // timing line in the log once a minute
         bool direct = true;         // 2.7.4: the rim's opening and pout moved with its bones (no body rebuilds); off = Classic (morphs)
+        int bulgeRate = 4;          // 2.7.4b: belly bulge body updates a second at most (12 = every tick, as before)
         bool fitGirth = true;       // 2.7.4 (Direct): the hole opened to fit the real thickness of whoever is in him, where PPA stops short
     };
     PerfSettings& Perf();

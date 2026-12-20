@@ -62,8 +62,9 @@ namespace {
         bool direct = false;
         float openT = 0.0f, open = 0.0f, poutT = 0.0f, pout = 0.0f, sinceDirect = 0.0f;
         RE::NiPoint3 off[kBones];              // what each bone should be moved by now, in his skin space
-        RE::NiPoint3 base[kBones], wrote[kBones];
+        RE::NiPoint3 base[kBones], wrote[kBones], wroteW[kBones];
         bool dTouched = false, dLogged = false;
+        int frames = 0, kept = 0, survived = 0; float diagT = 0.0f;   // 2.7.4b: does our move stay on the bones?
     };
     // the Pout morph: the rim drawn out along the canal, 0.86 units on average per 1.0 (out of the body)
     const RE::NiPoint3 kOut{0.0f, -0.7660f, -0.6428f};
@@ -153,9 +154,18 @@ namespace {
             Closure(s, breathAmp, c);
             if (s.direct) {   // 2.7.4: the bones are written when he is posed (OnPosed); here only what they should carry
                 s.sinceDirect += dt;
-                const float kd = 1.0f - std::exp(-dt / 0.06f);
-                s.open += (s.openT - s.open) * kd;
-                s.pout += (s.poutT - s.pout) * kd;
+                // 2.7.4b: the gape engine sends a new target every 80 ms - eased over a little longer than that, so the
+                // bones glide instead of stepping 12 times a second
+                s.open += (s.openT - s.open) * (1.0f - std::exp(-dt / 0.14f));
+                s.pout += (s.poutT - s.pout) * (1.0f - std::exp(-dt / 0.10f));
+                s.diagT += dt;
+                if (s.diagT > 10.0f) {
+                    if (s.frames > 30)
+                        logger::info("Anatomica direct: {:08X} - the rim bones were as we left them on {:.0f}% of frames, and our move was still "
+                                     "on them when the frame was drawn on {:.0f}% ({} frames; low numbers = something else rewrites them)",
+                                     it->first, 100.0f * s.kept / s.frames, 100.0f * s.survived / s.frames, s.frames);
+                    s.diagT = 0.0f; s.frames = s.kept = s.survived = 0;
+                }
                 for (int b = 0; b < kBones; ++b) {
                     const float amt = kA * (s.open - s.g * c[b]);   // out by the opening, in by the breathing / clench
                     const RE::NiPoint3 d = Dir(b);
@@ -380,6 +390,11 @@ namespace Wink {
         for (int b = 0; b < kBones; ++b) if (std::abs(s.off[b].x) + std::abs(s.off[b].y) + std::abs(s.off[b].z) > 1e-4f) { any = true; break; }
         const auto& rw = root->world;
         RE::NiUpdateData ud{};
+        if (s.dTouched) {   // 2.7.4b: was last frame's move still on the bones when it was drawn, and is it still there now?
+            ++s.frames;
+            if (same(nodes[0]->world.translate, s.wroteW[0])) ++s.survived;
+            if (same(nodes[0]->local.translate, s.wrote[0])) ++s.kept;
+        }
         for (int b = 0; b < kBones; ++b) {
             const RE::NiPoint3 cur = nodes[b]->local.translate;
             if (!s.dTouched || !same(cur, s.wrote[b])) s.base[b] = cur;   // freshly posed (or first time): that is the pose
@@ -395,6 +410,7 @@ namespace Wink {
             const RE::NiPoint3 want{s.base[b].x + l.x, s.base[b].y + l.y, s.base[b].z + l.z};
             if (!same(want, cur)) { nodes[b]->local.translate = want; nodes[b]->UpdateWorldData(&ud); }
             s.wrote[b] = want;
+            s.wroteW[b] = nodes[b]->world.translate;
         }
         s.dTouched = any;
         if (!any && s.openT <= 0.0f && std::abs(s.poutT) <= 0.0f && s.sinceDirect > 3.0f) { s.direct = false; CountDirect(); }

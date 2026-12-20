@@ -497,6 +497,8 @@ namespace {
         bool directFail = false;                 // 2.7.4: his bones did not take the Direct move: the morphs again (this session)
         float rimRest = 0.0f, failFor = 0.0f;    // 2.7.4: his rim bones' radius at rest (mesh units); how long the bones haven't followed
         float fitMax = 0.0f, fitR = 0.0f, fitPpa = 0.0f; double fitLogAt = -100.0; RE::FormID fitLogged = 0;   // 2.7.4: for the log
+        double bulgeSentAt = -100.0;             // 2.7.4b: when the belly bulge last went on the body
+        float fitOpen = 0.0f;                    // 2.7.4b: how far the bones open him beyond what he already is (eased, follows the lip)
         RE::FormID beastLogged = 0; double beastLogAt = -100.0; float beastMax = 0.0f, beastR = 0.0f; bool beastGuess = false;
         double inLast = -100.0;                  // last time a schlong was found in him by the bones
         bool held = false;                       // kept in by the hold this tick
@@ -539,6 +541,7 @@ namespace {
         it->second.urgent |= urgent;
     }
     // what the minute's timing line says
+    std::atomic<long> g_chg[5];   // 2.7.4b: body-morph changes per family this minute: bulge, canal, pout, gape, ring style
     struct PerfStat {
         double from = 0.0, ms = 0.0, msMax = 0.0; int ticks = 0;
         long fast = 0, slow = 0, slowRan = 0, off = 0;
@@ -738,6 +741,7 @@ namespace {
                 {
                     if (!s.ringSwellCleared) { SetMorph(act, "Anatomica Swell", "AnatomicaDuring", 0.0f); s.ringSwellCleared = true; }   // 2.4 test builds used Swell
                     static const char* kRingSl[5] = {"Anatomica Ring", "Anatomica Donut", "Anatomica Rosebud", "Anatomica Lips", "Anatomica Pucker"};
+                    ++g_chg[4];
                     for (int i = 0; i < 5; ++i)   // 2.5n: the chosen ring shape (its own strength); the others off
                         if (i == style || i == s.donutStyleSent || s.donutStyleSent < 0)
                             SetMorph(act, kRingSl[i], "AnatomicaDuring", i == style ? s.donut * During::DonutStyleStrength(i) : 0.0f);
@@ -981,6 +985,8 @@ namespace {
             // (the first time each session it is always sent: a save made mid-scene keeps the morphs it had)
             auto send = [&](const char* morph, float v, float& sent) {
                 if (sent < -50.0f || std::abs(v - sent) > 0.02f || (std::abs(v) < 1e-4f && std::abs(sent) > 1e-4f)) {
+                    const std::string_view mv(morph);   // 2.7.4b: which family changed (the timing line)
+                    ++g_chg[mv.starts_with("Anatomica Bulge") ? 0 : mv == "Anatomica Canal" ? 1 : mv == "Anatomica Pout" ? 2 : 3];
                     SetMorph(act, morph, "AnatomicaDuring", v);
                     update = true;
                     sent = v;
@@ -1017,24 +1023,43 @@ namespace {
                 const bool beast = bo && Colossal::BeastForm(bo) != 0;
                 // 2.7.4 (Direct): anyone thicker than PPA opens him (PPA stops at its widest, the shaft then cut through
                 // the rim) - the hole is opened the rest of the way to his real thickness where it passes the rim
+                // 2.7.4b: measured, not guessed: his lip as it really is now (his canal mesh as posed - PPA's spread and our
+                // own bones both in it) against the shaft where it passes the rim; the bones open him a little further while
+                // the lip is tighter than the shaft, and give back while it is wider. PPA spreads the ring by scaling its
+                // bones, which their positions don't show (the first 2.7.4 build added to it and opened him twice over).
+                bool fitting = false;
                 if (direct && g_perf.fitGirth && c.ok && bo && !beast) {
                     float r = Fluid::GirthAt(bo, (c.h + c.a * (0.4f * c.sc)).ni(), c.a.ni());
                     if (r > 4.5f * c.sc) r = -1.0f;   // a slanted slice reads far too thick
-                    if (r > 0.0f && rimNow > 0.0f && s.rimRest > 0.0f) {
-                        constexpr float kRest = 0.5f;
-                        const float ppa = std::max(0.0f, rimNow - s.rimRest - 2.0f * applied);   // what PPA has opened him already
-                        want = std::clamp((r / c.sc * dw.beastFit - kRest - ppa) / 2.0f, 0.0f, 4.0f);
-                        s.fitMax = std::max(s.fitMax, want); s.fitR = std::max(s.fitR, r / c.sc); s.fitPpa = std::max(s.fitPpa, ppa);
+                    if (r > 0.0f) {
+                        V up = Cross(c.a, c.x); const float lu = Len(up);
+                        if (lu > 1e-4f) {
+                            up = up * (1.0f / lu);
+                            const V rt = Cross(up, c.a);
+                            const Fluid::RimRead rd = Fluid::RimEdge(act, c.h.ni(), c.a.ni(), rt.ni(), up.ni(), {0.4f * c.sc}, 8, 0.5f * c.sc, false);
+                            float sum = 0.0f; int n = 0;
+                            for (int k = 0; k < 8; ++k) if (rd.has[0][k]) { sum += rd.q[0][k]; ++n; }
+                            if (n >= 5) {
+                                const float lip = sum / static_cast<float>(n) / c.sc;            // his lip's radius now (mesh units)
+                                const float target = r / c.sc * 1.02f;   // snug round him (the werewolf "how snug" setting leaves a gaping stretch at its 150% default)
+                                const float err = std::clamp(target - lip, -1.5f, 1.5f);
+                                s.fitOpen = std::clamp(s.fitOpen + 0.5f * err * std::min(1.0f, dt / 0.3f), 0.0f, 4.0f);   // (2 bone units widen the lip ~1:1 here)
+                                fitting = true;
+                                s.fitMax = std::max(s.fitMax, s.fitOpen); s.fitR = std::max(s.fitR, r / c.sc); s.fitPpa = std::max(s.fitPpa, lip);
+                            }
+                        }
                     }
                     if ((bo->GetFormID() != s.fitLogged || now - s.fitLogAt > 20.0) && s.fitMax > 0.0f) {
                         const char* an = act->GetDisplayFullName();
                         const char* bn = bo->GetDisplayFullName();
-                        logger::info("Anatomica fit: {} round {} ({:08X}) - schlong up to {:.1f} units across at the hole, PPA opened him up to "
-                                     "+{:.2f}, Anatomica opened the rest: up to {:.2f} (fit {:.0f}%)", an ? an : "?", bn ? bn : "?", bo->GetFormID(),
-                                     s.fitR * 2.0f, s.fitPpa, s.fitMax, dw.beastFit * 100.0f);
+                        logger::info("Anatomica fit: {} round {} ({:08X}) - schlong up to {:.1f} units across at the hole, his lip up to {:.1f} "
+                                     "across, the bones opened him up to {:.2f} more", an ? an : "?", bn ? bn : "?", bo->GetFormID(),
+                                     s.fitR * 2.0f, s.fitPpa * 2.0f, s.fitMax);
                         s.fitLogged = bo->GetFormID(); s.fitLogAt = now; s.fitMax = 0.0f; s.fitR = 0.0f; s.fitPpa = 0.0f;
                     }
                 }
+                if (!fitting) s.fitOpen = std::max(0.0f, s.fitOpen - dt / 0.5f);   // out of him: give it back
+                else want = s.fitOpen;
                 if (dw.beastOpen && c.ok && beast) {
                     float r = Fluid::GirthAt(bo, (c.h + c.a * (0.4f * c.sc)).ni(), c.a.ni());
                     bool guess = false;
@@ -1072,7 +1097,25 @@ namespace {
                 send("Anatomica Pout", s.ringPos, s.poutSent);
             }
             send("Anatomica Canal", s.canal, s.canalSent);
-            for (int i = 0; i < kNB; ++i) send(BulgeNames()[i].c_str(), s.bulge[i], s.bulgeSent[i]);
+            {   // 2.7.4b: the belly bulge goes on the body a few times a second at most, and only when it has visibly changed
+                // (it was every tick - most of the body rebuilds in a scene); going flat is always sent at once
+                float dmax = 0.0f; bool anyOn = false, anySent = false;
+                for (int i = 0; i < kNB; ++i) {
+                    const float was = s.bulgeSent[i] < -50.0f ? 0.0f : s.bulgeSent[i];
+                    dmax = std::max(dmax, std::abs(s.bulge[i] - was));
+                    if (s.bulge[i] > 1e-4f) anyOn = true;
+                    if (was > 1e-4f) anySent = true;
+                }
+                const double gap = 1.0 / static_cast<double>(std::clamp(g_perf.bulgeRate, 1, 12));
+                const bool flat = !anyOn && anySent;
+                if (flat || (now - s.bulgeSentAt >= gap - 0.01 && dmax > 0.04f)) {
+                    for (int i = 0; i < kNB; ++i) {
+                        if (flat) s.bulge[i] = 0.0f;
+                        send(BulgeNames()[i].c_str(), s.bulge[i], s.bulgeSent[i]);
+                    }
+                    s.bulgeSentAt = now;
+                }
+            }
             { std::lock_guard gl(g_gapeMx); g_during[act->GetFormID()] = {tip.ok ? tip.depth : -100.0f, s.canal, s.ringPos, -1.0f, s.held}; }
         }
         {   // 2.7.2: anything going on with him (the tick keeps him on the fast tick while there is)
@@ -1772,6 +1815,9 @@ namespace {
                                  "colour: {} looked at, {} applied, {} unchanged / dressed",
                                  now - g_ps.from, g_ps.ms / t, g_ps.msMax, g_ps.ticks, g_ps.fast / t, g_ps.slow / t, g_ps.slowRan, g_ps.off / t,
                                  g_ps.rb, g_ps.rbQueued, g_ps.rbWait, g_ps.colLooked, g_ps.colDone, g_ps.colSkipped);
+                    logger::info("Anatomica timing: body shapes changed - belly bulge {}, canal {}, pout {}, gape (beast) {}, ring style {} | rim moved with bones: {}",
+                                 g_chg[0].exchange(0), g_chg[1].exchange(0), g_chg[2].exchange(0), g_chg[3].exchange(0), g_chg[4].exchange(0),
+                                 g_perf.direct ? "yes (Direct)" : "no (Classic)");
                 }
                 g_ps = PerfStat{};
                 g_ps.from = now;
@@ -1971,6 +2017,10 @@ namespace Engine {
             ImGuiMCP::Unindent();
         }
         // 2.7.4
+        ch |= Tr::SliderInt("Belly bulge: body updates a second", &p.bulgeRate, 1, 12, "%d");
+        help("The belly bulge is a body shape: every change rebuilds his whole body, the biggest cost in a scene. It goes on "
+             "at most this often, and only when it has visibly changed. 4 = smooth enough for most strokes; 12 = every "
+             "update (as before 2.7.4); lower = less work.");
         ch |= Tr::Checkbox("Move the rim with its bones (Direct)", &p.direct);
         help("On (recommended): the gape, the opening round a beast or a thick partner and the rim drawn along with each "
              "stroke are moved with the rim's own bones every frame - smooth, and no body rebuilds. If something else holds "
@@ -1981,7 +2031,7 @@ namespace Engine {
             ch |= Tr::Checkbox("Open to the real thickness of whoever is in him", &p.fitGirth);
             help("PPA stops opening him at its widest, and a thicker schlong then cut through the rim. On: the hole opens the "
                  "rest of the way to fit him, measured where his shaft passes the rim (a knot or a flare opens it as it goes "
-                 "through). How snug uses the same setting as for werewolves: \"How snug round them\" on the During sex page.");
+                 "through), just as wide as his shaft - no wider.");
             ImGuiMCP::Unindent();
         }
         ch |= Tr::Checkbox("Timing line in the log once a minute", &p.log);
