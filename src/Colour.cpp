@@ -865,6 +865,7 @@ namespace {
                 p.log = ini.GetBoolValue("Performance", "TimingLog", p.log);
                 p.direct = ini.GetBoolValue("Performance", "DirectRim", p.direct);      // 2.7.4
                 p.fitGirth = ini.GetBoolValue("Performance", "FitGirth", p.fitGirth);   // 2.7.4
+                p.live = ini.GetBoolValue("Performance", "LiveShapes", p.live);         // 2.7.5
                 p.bulgeRate = std::clamp(static_cast<int>(ini.GetLongValue("Performance", "BulgeRate", p.bulgeRate)), 1, 12);
             }
             g.loadDelay = GetF(ini, "Colour", "LoadDelay", g.loadDelay);
@@ -1022,6 +1023,7 @@ namespace {
             ini.SetBoolValue("Performance", "TimingLog", p.log);
             ini.SetBoolValue("Performance", "DirectRim", p.direct);
             ini.SetBoolValue("Performance", "FitGirth", p.fitGirth);
+            ini.SetBoolValue("Performance", "LiveShapes", p.live);
             ini.SetLongValue("Performance", "BulgeRate", p.bulgeRate);
         }
         ini.SetDoubleValue("Colour", "LoadDelay", g.loadDelay);
