@@ -1,4 +1,5 @@
 #include <unordered_set>
+#include <set>
 #include "SKSEMenuFramework.h"
 #include "Lang.h"
 #include "OStrandsLink.h"
@@ -732,14 +733,17 @@ namespace {
             s.rimRest = s.rimRest > 0.0f ? s.rimRest + (rimNow - s.rimRest) * 0.2f : rimNow;
         if (direct && rimNow > 0.0f && s.rimRest > 0.0f && !partner && !atEntrance && applied > 0.3f) {
             // after sex nothing else moves his rim: the bones should carry the whole opening (2 units per 1.0)
-            if (rimNow - s.rimRest < 0.3f * 2.0f * applied) s.failFor += dt; else s.failFor = 0.0f;
+            // 2.7.4e: against what the bones really carry now (the breathing and a clench pull them in - it was 2 x the
+            // opening, so a man breathing / clenching after sex was taken for one whose bones don't follow)
+            const float asked = Wink::DirectAsked(act->GetFormID());
+            if (asked > 0.5f && rimNow - s.rimRest < 0.3f * asked) s.failFor += dt; else s.failFor = 0.0f;
             if (s.failFor > 3.0f) {
                 s.directFail = true;
                 Wink::StopDirect(act->GetFormID());
                 s.sent = -1.0f; s.holeSent = -100.0f; s.poutSent = -100.0f;   // the morphs take over at once
                 logger::warn("Anatomica direct: the rim bones of {} ({:08X}) do not follow (radius {:.2f}, at rest {:.2f}, asked +{:.2f}) - "
                              "something else holds them; back to the morphs for him this session", act->GetName(), act->GetFormID(),
-                             rimNow, s.rimRest, 2.0f * applied);
+                             rimNow, s.rimRest, Wink::DirectAsked(act->GetFormID()));
             }
         }
         {   // During sex page: the rim swells into a puffy ring while he is taken, and settles a few seconds after
@@ -1987,6 +1991,201 @@ namespace Engine {
     int Mode() { return g_morph ? ((g_ovr && g_ovl) ? 3 : 1) : 0; }
 
     PerfSettings& Perf() { return g_perf; }
+    // 2.7.5 test: Anatomica writing the belly shape into the body's own vertex buffer itself, no RaceMenu rebuild.
+    // Step 1 is only a look (how the game holds the body) and a one-off push of "Anatomica Bulge Belly" to see that it
+    // shows. D3D11 is reached through the interfaces' own tables, so no extra headers are needed.
+    namespace Live {
+        struct BufDesc { std::uint32_t byteWidth, usage, bindFlags, cpuAccess, misc, stride; };
+        struct SubData { const void* mem; std::uint32_t pitch, slicePitch; };
+        template <class R, class... A> R VCall(void* obj, int idx, A... a) {
+            auto fn = reinterpret_cast<R(__stdcall*)(void*, A...)>((*reinterpret_cast<void***>(obj))[idx]);
+            return fn(obj, a...);
+        }
+        void* Device() { auto* r = reinterpret_cast<std::uint8_t*>(RE::BSGraphics::Renderer::GetSingleton()); return r ? *reinterpret_cast<void**>(r + 0x10 + 0x38) : nullptr; }
+        void* Context() { auto* r = reinterpret_cast<std::uint8_t*>(RE::BSGraphics::Renderer::GetSingleton()); return r ? *reinterpret_cast<void**>(r + 0x10 + 0x40) : nullptr; }
+        bool GetDesc(void* buf, BufDesc& d) { if (!buf) return false; VCall<void>(buf, 10, &d); return true; }   // ID3D11Buffer::GetDesc
+        float Half2F(std::uint16_t h) {
+            const std::uint32_t s = (h & 0x8000u) << 16, e = (h >> 10) & 0x1F, m = h & 0x3FF;
+            std::uint32_t f;
+            if (e == 0) { if (m == 0) f = s; else { float v = std::ldexp(static_cast<float>(m), -24); return (h & 0x8000) ? -v : v; } }
+            else if (e == 31) f = s | 0x7F800000u | (m << 13);
+            else f = s | ((e + 112) << 23) | (m << 13);
+            float out; std::memcpy(&out, &f, 4); return out;
+        }
+        std::uint16_t F2Half(float v) {
+            std::uint32_t f; std::memcpy(&f, &v, 4);
+            const std::uint32_t s = (f >> 16) & 0x8000u; int e = static_cast<int>((f >> 23) & 0xFF) - 112; std::uint32_t m = f & 0x7FFFFF;
+            if (e <= 0) return static_cast<std::uint16_t>(s);
+            if (e >= 31) return static_cast<std::uint16_t>(s | 0x7BFF);
+            m += 0x1000;   // round
+            if (m & 0x800000) { m = 0; if (++e >= 31) return static_cast<std::uint16_t>(s | 0x7BFF); }
+            return static_cast<std::uint16_t>(s | (e << 10) | (m >> 13));
+        }
+        struct Morph { std::vector<std::uint16_t> idx; std::vector<RE::NiPoint3> d; };
+        // one morph of one shape from a BodySlide .tri (PIRT): shapes -> morphs -> (index, short xyz * mult)
+        bool ReadTri(const std::string& rel, const std::string& shape, const std::string& morph, Morph& out) {
+            std::ifstream f("Data\\meshes\\" + rel, std::ios::binary);
+            if (!f) return false;
+            std::vector<char> b((std::istreambuf_iterator<char>(f)), {});
+            std::size_t o = 0;
+            auto need = [&](std::size_t n) { return o + n <= b.size(); };
+            auto u8 = [&]() { return static_cast<std::uint8_t>(b[o++]); };
+            auto u16 = [&]() { std::uint16_t v; std::memcpy(&v, &b[o], 2); o += 2; return v; };
+            auto str = [&]() { const std::size_t L = u8(); std::string x(&b[o], L); o += L; return x; };
+            if (!need(6) || std::memcmp(b.data(), "PIRT", 4) != 0) return false;
+            o = 4;
+            const int ns = u16();
+            for (int si = 0; si < ns && need(3); ++si) {
+                const std::string sh = str();
+                const int nm = u16();
+                for (int mi = 0; mi < nm && need(1); ++mi) {
+                    const std::string mn = str();
+                    float mult; std::memcpy(&mult, &b[o], 4); o += 4;
+                    const int nv = u16();
+                    if (!need(static_cast<std::size_t>(nv) * 8)) return false;
+                    if (sh == shape && mn == morph) {
+                        out.idx.resize(nv); out.d.resize(nv);
+                        for (int i = 0; i < nv; ++i) {
+                            std::int16_t xyz[3]; out.idx[i] = u16(); std::memcpy(xyz, &b[o], 6); o += 6;
+                            out.d[i] = { xyz[0] * mult, xyz[1] * mult, xyz[2] * mult };
+                        }
+                        return true;
+                    }
+                    o += static_cast<std::size_t>(nv) * 8;
+                }
+            }
+            return false;
+        }
+        std::string BodyTri(RE::NiAVObject* geo) {
+            for (auto* n = geo; n; n = n->parent) {
+                if (auto* x = n->GetExtraData<RE::NiStringExtraData>("BODYTRI"); x && x->value) return x->value;
+                if (n->parent && n->parent->parent == nullptr) break;
+            }
+            return {};
+        }
+        RE::Actor* Target() {
+            if (auto sel = RE::Console::GetSelectedRef()) if (auto* a = sel->As<RE::Actor>()) return a;
+            return RE::PlayerCharacter::GetSingleton();
+        }
+        struct Pushed { RE::NiPointer<RE::BSGeometry> geo; RE::BSGraphics::TriShape* tri = nullptr; void* vb = nullptr; std::vector<std::uint8_t> base; void* oldVb = nullptr; };
+        std::vector<Pushed> g_pushed;
+        std::string g_report = "Not looked yet.";
+        void Look() {
+            auto* a = Target();
+            auto* root = a ? a->Get3D(false) : nullptr;
+            std::string rep = std::format("{}:\n", a ? a->GetDisplayFullName() : "?");
+            if (!root) { g_report = rep + "no 3D loaded"; return; }
+            RE::BSVisit::TraverseScenegraphGeometries(root, [&](RE::BSGeometry* geo) {
+                auto& gd = geo->GetGeometryRuntimeData();
+                auto* si = gd.skinInstance.get();
+                auto* sp = si ? si->skinPartition.get() : nullptr;
+                if (!sp || sp->numPartitions == 0) return RE::BSVisit::BSVisitControl::kContinue;
+                auto& p0 = sp->partitions[0];
+                std::uint64_t raw = 0; std::memcpy(&raw, &p0.vertexDesc, 8);
+                std::set<void*> bufs;
+                for (std::uint32_t i = 0; i < sp->numPartitions; ++i) bufs.insert(sp->partitions[i].buffData);
+                auto* t = p0.buffData;
+                BufDesc d{};
+                const bool okd = t && GetDesc(t->vertexBuffer, d);
+                std::string line = std::format("  '{}': {} verts, {} partitions, {} vertex buffers, stride {} B, {} precision, raw data {}",
+                    geo->name.c_str(), sp->vertexCount, sp->numPartitions, bufs.size(), (raw & 0xF) * 4,
+                    ((raw >> 44) & 0x400) ? "full" : "half", (t && t->rawVertexData) ? "kept" : "none");
+                if (okd) line += std::format(", buffer {} B usage {} cpu {:#x} bind {:#x} misc {:#x}", d.byteWidth, d.usage, d.cpuAccess, d.bindFlags, d.misc);
+                const auto tri = BodyTri(geo);
+                if (!tri.empty()) line += ", BODYTRI " + tri;
+                logger::info("Anatomica live test: {}", line);
+                rep += line + "\n";
+                return RE::BSVisit::BSVisitControl::kContinue;
+            });
+            g_report = rep;
+        }
+        // pushes "Anatomica Bulge Belly" (amount 1 = the full shape) into each body shape that has it
+        void Push(float amount) {
+            auto* a = Target();
+            auto* root = a ? a->Get3D(false) : nullptr;
+            void* ctx = Context(); void* dev = Device();
+            if (!root || !ctx || !dev) { g_report = "No 3D or renderer."; return; }
+            std::string rep;
+            RE::BSVisit::TraverseScenegraphGeometries(root, [&](RE::BSGeometry* geo) {
+                auto* si = geo->GetGeometryRuntimeData().skinInstance.get();
+                auto* sp = si ? si->skinPartition.get() : nullptr;
+                if (!sp || sp->numPartitions == 0) return RE::BSVisit::BSVisitControl::kContinue;
+                auto* t = sp->partitions[0].buffData;
+                const auto tri = BodyTri(geo);
+                if (!t || !t->rawVertexData || !t->vertexBuffer || tri.empty()) return RE::BSVisit::BSVisitControl::kContinue;
+                Morph m;
+                if (!ReadTri(tri, geo->name.c_str(), "Anatomica Bulge Belly", m)) return RE::BSVisit::BSVisitControl::kContinue;
+                std::uint64_t raw = 0; std::memcpy(&raw, &sp->partitions[0].vertexDesc, 8);
+                const std::uint32_t stride = static_cast<std::uint32_t>(raw & 0xF) * 4, n = sp->vertexCount;
+                const bool full = ((raw >> 44) & 0x400) != 0;
+                BufDesc d{};
+                GetDesc(t->vertexBuffer, d);
+                if (stride == 0 || d.byteWidth < stride * n) { rep += std::format("'{}': buffer size doesn't match, left alone\n", geo->name.c_str()); return RE::BSVisit::BSVisitControl::kContinue; }
+                Pushed* pu = nullptr;
+                for (auto& x : g_pushed) if (x.geo.get() == geo && x.tri == t) pu = &x;
+                if (!pu) { g_pushed.push_back({ RE::NiPointer<RE::BSGeometry>(geo), t, t->vertexBuffer, std::vector<std::uint8_t>(t->rawVertexData, t->rawVertexData + stride * n) }); pu = &g_pushed.back(); }
+                std::vector<std::uint8_t> v = pu->base;
+                for (std::size_t i = 0; i < m.idx.size(); ++i) {
+                    if (m.idx[i] >= n) continue;
+                    auto* p = v.data() + static_cast<std::size_t>(m.idx[i]) * stride;
+                    if (full) { float* f = reinterpret_cast<float*>(p); f[0] += m.d[i].x * amount; f[1] += m.d[i].y * amount; f[2] += m.d[i].z * amount; }
+                    else { auto* h = reinterpret_cast<std::uint16_t*>(p); for (int k = 0; k < 3; ++k) h[k] = F2Half(Half2F(h[k]) + (&m.d[i].x)[k] * amount); }
+                }
+                const auto t0 = std::chrono::steady_clock::now();
+                std::string how;
+                if (d.usage == 0) {   // DEFAULT: written in place
+                    VCall<void>(ctx, 48, t->vertexBuffer, 0u, static_cast<const void*>(nullptr), static_cast<const void*>(v.data()), 0u, 0u);   // UpdateSubresource
+                    how = "written in place";
+                } else {   // immutable / dynamic: a buffer of our own swapped in (the game's kept to put back)
+                    BufDesc nd = d; nd.usage = 0; nd.cpuAccess = 0;
+                    SubData sd{ v.data(), 0, 0 };
+                    void* nb = nullptr;
+                    const long hr = VCall<long>(dev, 3, static_cast<const void*>(&nd), static_cast<const void*>(&sd), &nb);   // CreateBuffer
+                    if (hr < 0 || !nb) { rep += std::format("'{}': couldn't make a buffer ({:#x})\n", geo->name.c_str(), static_cast<std::uint32_t>(hr)); return RE::BSVisit::BSVisitControl::kContinue; }
+                    if (!pu->oldVb) pu->oldVb = t->vertexBuffer; else VCall<unsigned long>(t->vertexBuffer, 2);   // Release our previous one
+                    t->vertexBuffer = static_cast<decltype(t->vertexBuffer)>(nb);
+                    how = std::format("own buffer swapped in (game's was usage {})", d.usage);
+                }
+                std::memcpy(t->rawVertexData, v.data(), v.size());
+                const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+                rep += std::format("'{}': {} of {} verts moved at {:.0f}%, {} in {:.0f} us\n", geo->name.c_str(), m.idx.size(), n, amount * 100.0f, how, us);
+                return RE::BSVisit::BSVisitControl::kContinue;
+            });
+            g_report = rep.empty() ? std::string("No body shape with \"Anatomica Bulge Belly\" in its BODYTRI found.") : rep;
+            logger::info("Anatomica live test: push {:.0f}%:\n{}", amount * 100.0f, g_report);
+        }
+        void Undo() {
+            void* ctx = Context();
+            int n = 0;
+            for (auto& x : g_pushed) {
+                if (!x.geo) continue;
+                auto* si = x.geo->GetGeometryRuntimeData().skinInstance.get();
+                auto* sp = si ? si->skinPartition.get() : nullptr;
+                if (!sp || sp->numPartitions == 0 || sp->partitions[0].buffData != x.tri) continue;   // rebuilt since: nothing of ours left
+                if (x.oldVb) { VCall<unsigned long>(x.tri->vertexBuffer, 2); x.tri->vertexBuffer = static_cast<decltype(x.tri->vertexBuffer)>(x.oldVb); }
+                else if (ctx) VCall<void>(ctx, 48, x.tri->vertexBuffer, 0u, static_cast<const void*>(nullptr), static_cast<const void*>(x.base.data()), 0u, 0u);
+                if (x.tri->rawVertexData) std::memcpy(x.tri->rawVertexData, x.base.data(), x.base.size());
+                ++n;
+            }
+            g_pushed.clear();
+            g_report = std::format("Put back ({} shapes).", n);
+            logger::info("Anatomica live test: {}", g_report);
+        }
+        float g_amount = 1.0f;
+    }
+
+    void LiveSection() {
+        if (!Tr::CollapsingHeader("Test: live belly (no RaceMenu)###anlive")) return;
+        Tr::TextWrapped("A test for Anatomica writing the belly shape into the body itself. Works on the console-selected man, "
+                        "else you. Look first; Push moves his belly out by the amount; Put back undoes it. Nothing is saved.");
+        if (Tr::Button("Look at his body")) SKSE::GetTaskInterface()->AddTask([] { Live::Look(); });
+        Tr::SliderFloat("Amount###livea", &Live::g_amount, 0.0f, 2.0f, "%.2f");
+        if (Tr::Button("Push the belly out")) { const float a = Live::g_amount; SKSE::GetTaskInterface()->AddTask([a] { Live::Push(a); }); }
+        ImGuiMCP::SameLine();
+        if (Tr::Button("Put back")) SKSE::GetTaskInterface()->AddTask([] { Live::Undo(); });
+        Tr::TextWrapped("%s", Live::g_report.c_str());
+    }
+
     bool PerfSection() {
         auto help = [](const char* t) {
             ImGuiMCP::SameLine();
@@ -2059,6 +2258,7 @@ namespace Engine {
         help("AnatomicaMenu.log: how long Anatomica's update takes, how many men got fast / slow / no updates, body "
              "rebuilds and the colour pass.");
         if (Tr::Button("Performance defaults")) { p = PerfSettings{}; ch = true; }
+        LiveSection();   // 2.7.5 test
         return ch;
     }
 

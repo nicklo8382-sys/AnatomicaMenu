@@ -26,6 +26,7 @@ namespace Wink {
     void OnPosed(RE::Actor* a);                    // the actor's animation update has just posed him: the bones now
     bool AnyDirect();                              // anyone being moved this way (cheap, every frame)
     float DirectOpen(RE::FormID id);               // the opening the bones carry right now (gape units)
+    float DirectAsked(RE::FormID id);   // 2.7.4e: the outward move the bones carry now (mesh units, after breathing / clench)
     // 2.7.4d: each side opened to his partner's shaft on that side (right, up, left, down of his hole - world directions
     // rt / up), gape units per side; on top of SetDirect's even opening
     void SetDirectFit(RE::Actor* a, const RE::NiPoint3& rt, const RE::NiPoint3& up, const float fit[4]);

@@ -67,6 +67,7 @@ namespace {
         // 2.7.4 Direct: the opening carried by the bones themselves (instead of the body morphs)
         bool direct = false;
         float openT = 0.0f, open = 0.0f, poutT = 0.0f, pout = 0.0f, sinceDirect = 0.0f;
+        float asked = 0.0f;   // 2.7.4e: what the bones carry outward now, on average (after the breathing / clench pull in)
         float fitT[kBones]{}, fit[kBones]{};   // 2.7.4d: each bone's own extra opening (the shaft's shape on its side)
         RE::NiPoint3 off[kBones];              // what each bone should be moved by now, in his skin space
         RE::NiPoint3 base[kBones], wrote[kBones], wroteW[kBones];
@@ -174,8 +175,10 @@ namespace {
                                      "number = something else rewrites them)", it->first, 100.0f * s.kept / s.frames, s.frames);
                     s.diagT = 0.0f; s.frames = s.kept = s.survived = 0;
                 }
+                s.asked = 0.0f;
                 for (int b = 0; b < kBones; ++b) {
                     const float amt = kA * (s.open + s.fit[b] - s.g * c[b]);   // out by the opening (and its side's fit), in by the breathing / clench
+                    s.asked += amt / kBones;
                     const RE::NiPoint3 d = Dir(b);
                     s.off[b] = {d.x * amt + kOut.x * kP * s.pout, d.y * amt + kOut.y * kP * s.pout, d.z * amt + kOut.z * kP * s.pout};
                 }
@@ -393,6 +396,11 @@ namespace Wink {
         it->second.openT = 0.0f; it->second.poutT = 0.0f; it->second.sinceDirect = 10.0f;
     }
     bool AnyDirect() { return g_directN.load(std::memory_order_relaxed) > 0; }
+    float DirectAsked(RE::FormID id) {
+        std::lock_guard lk(g_lock);
+        auto it = g_states.find(id);
+        return (it == g_states.end() || !it->second.direct) ? 0.0f : it->second.asked;
+    }
     float DirectOpen(RE::FormID id) {
         std::lock_guard lk(g_lock);
         auto it = g_states.find(id);
