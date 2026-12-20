@@ -2039,10 +2039,10 @@ namespace Engine {
              "Off (Classic): the body shapes, as before 2.7.4 - every change rebuilds his body.");
         if (p.direct) {
             ImGuiMCP::Indent();
-            ch |= Tr::Checkbox("Open to the real thickness of whoever is in him", &p.fitGirth);
-            help("PPA stops opening him at its widest, and a thicker schlong then cut through the rim. On: the hole opens the "
-                 "rest of the way to fit him, measured where his shaft passes the rim (a knot or a flare opens it as it goes "
-                 "through), just as wide as his shaft - no wider.");
+            ch |= Tr::Checkbox("Experimental: the bones open him further round a thick partner", &p.fitGirth);
+            help("Off by default. For a thick partner, raise \"The widest he can open\" on the During sex page instead: PPA then opens him "
+                 "to the shaft itself (it measures it) and the hole keeps its shape. On: the rim bones push the rest of the way on top of "
+                 "PPA - it can pull the hole out of shape.");
             ImGuiMCP::Unindent();
         }
         ch |= Tr::Checkbox("Timing line in the log once a minute", &p.log);

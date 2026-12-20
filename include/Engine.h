@@ -50,7 +50,7 @@ namespace Engine {
         bool log = true;            // timing line in the log once a minute
         bool direct = true;         // 2.7.4: the rim's opening and pout moved with its bones (no body rebuilds); off = Classic (morphs)
         int bulgeRate = 12;         // 2.7.4b: belly bulge body updates a second at most (12 = every update, as before - the default: it follows his strokes)
-        bool fitGirth = true;       // 2.7.4 (Direct): the hole opened to fit the real thickness of whoever is in him, where PPA stops short
+        bool fitGirth = false;      // 2.7.4 (Direct, experimental, off): the bones open the hole further round a thick partner - PPA does it better with a higher "widest he can open"
     };
     PerfSettings& Perf();
     bool PerfSection();                           // its menu section (true = changed)

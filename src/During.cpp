@@ -23,7 +23,7 @@ namespace {
     // PPA's anus settings in Anatomica's override file (what the installer ships)
     struct Tight {
         float scale = 0.4f;       // Scale: how far he opens around the schlong
-        float scaleMax = 1.1f;    // ScaleMax: the widest PPA opens him
+        float scaleMax = 2.0f;    // ScaleMax: the widest PPA opens him (2.7.4: was 1.1 - a big partner cut through the rim; 2.0 tested fine on very large ones)
         float grip = 1.0f;        // GripStrength: how hard the rim grips the shaft
         float fwd = 1.0f;         // GripClampForward: how far the rim is drawn in on the push
         float back = 0.3f;        // GripClampBackward: how far it is pulled out on the withdraw
@@ -429,7 +429,7 @@ namespace During {
             static const char* presets[] = {"Choose a preset...", "Very tight", "Tight", "Anatomica default", "Loose", "Very loose"};
             static int pick = 0;
             if (Tr::Combo("Preset", &pick, presets, 6) && pick > 0) {
-                constexpr float sc[5][2] = {{0.25f, 0.80f}, {0.32f, 0.95f}, {0.40f, 1.10f}, {0.55f, 1.50f}, {0.70f, 2.00f}};
+                constexpr float sc[5][2] = {{0.25f, 2.00f}, {0.32f, 2.00f}, {0.40f, 2.00f}, {0.55f, 2.40f}, {0.70f, 3.00f}};   // 2.7.4: the widest at least 2.0 (below it a big partner cut through the rim)
                 g_t.scale = sc[pick - 1][0];
                 g_t.scaleMax = sc[pick - 1][1];
                 if (pick == 3) g_t = Tight{};
