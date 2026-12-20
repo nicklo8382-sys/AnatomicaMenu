@@ -185,7 +185,17 @@ namespace {
             {"BearD 4", "BearD 5", "BearD 6", "BearD 7", "BearD 8", "BearD 9"}};
         if (o && root && Colossal::BeastForm(o) != 0)
             for (auto& c : kBeast) if (Node(root, c.front()) && Node(root, c.back())) return c;
+        // 2.7.4: a horse (Animated Beasts Cocks' horse skeleton: HS Base, HS 2 .. HS 7) - its schlong is on its own bones
+        static const std::vector<const char*> kHorse{"HS 2", "HS 3", "HS 4", "HS 5", "HS 6", "HS 7"};
+        if (o && root && Node(root, kHorse.front()) && Node(root, kHorse.back())) return kHorse;
         return kHuman;
+    }
+    // 2.7.4: a partner whose schlong Anatomica can steer into a mouth: a beast form, or a horse on its own schlong bones
+    bool Steerable(RE::Actor* o) {
+        if (!o) return false;
+        if (Colossal::BeastForm(o) != 0) return true;
+        auto* root = o->Get3D(false);
+        return root && Node(root, "HS 2") && Node(root, "HS 7");
     }
     Tip TipIn(const Canal& c, RE::Actor* o) {
         Tip t;
@@ -1857,7 +1867,7 @@ namespace Engine {
     void Install() { std::thread(Loop).detach(); AnimHook::Install(); }
     // 2.7a: a beast's schlong in his mouth - steered in through his lips and then down his throat, the way it is into him
     void GuideMouth(RE::Actor* beast, RE::Actor* bottom, const RE::NiPoint3& lips, const RE::NiPoint3& inward, const RE::NiPoint3& down, float d1, float sc) {
-        if (!beast || !bottom || Colossal::BeastForm(beast) == 0) return;
+        if (!beast || !bottom || !Steerable(beast)) return;   // 2.7.4: horses too (PPA leaves their mouth aim short - it went in at his chin)
         const ::During::Want dw = ::During::Get();
         if (!dw.beastGuide) return;
         auto* br = beast->Get3D(false);
@@ -1875,7 +1885,7 @@ namespace Engine {
     }
     // 2.7a: the tip of a beast's own schlong (werewolf / Vampire Lord / werebear bones) - false for anyone else
     bool BeastTip(RE::Actor* a, RE::NiPoint3& tip) {
-        if (!a || Colossal::BeastForm(a) == 0) return false;
+        if (!a || !Steerable(a)) return false;   // 2.7.4: and a horse's
         auto* root = a->Get3D(false);
         if (!root) return false;
         const auto ch = ShaftBones(a, root);
