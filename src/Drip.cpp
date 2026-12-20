@@ -2,6 +2,7 @@
 #include "Training.h"
 #include "Face.h"
 #include "Drip.h"
+#include "Engine.h"
 #include "Lang.h"
 #include "Virgin.h"
 #include "Kinds.h"
@@ -174,6 +175,7 @@ namespace {
 
     // ---------------------------------------------------------------- NiOverride (texture of the cum)
     void NiOvrTex(RE::TESObjectREFR* ref, const char* node, const std::string& tex) {
+        if (auto* a = ref ? ref->As<RE::Actor>() : nullptr; a && Engine::NodeString(a, node, 9, 0, tex, false)) return;   // 2.7.4: no Papyrus
         auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
         if (!vm || !ref) return;
         auto* args = RE::MakeFunctionArguments(std::move(ref), false, RE::BSFixedString(node), static_cast<std::int32_t>(9),

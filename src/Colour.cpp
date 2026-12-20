@@ -3181,6 +3181,10 @@ namespace Colour {
             });
     }
     void SetMorph(RE::Actor* a, const char* morph, const char* key, float v) {
+        if (Engine::Mode() > 0) {   // 2.7.4: RaceMenu's body morph interface, no Papyrus
+            if (auto* t = SKSE::GetTaskInterface()) t->AddTask([a, m = std::string(morph), k = std::string(key), v]() { Engine::BodyMorph(a, m.c_str(), k.c_str(), v); Engine::UpdateBody(a); });
+            return;
+        }
         RE::TESObjectREFR* ref = a;
         CallStatic("NiOverride", "SetBodyMorph", ref, RE::BSFixedString(morph), RE::BSFixedString(key), v);
         CallStatic("NiOverride", "UpdateModelWeight", ref);

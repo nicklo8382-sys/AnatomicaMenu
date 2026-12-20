@@ -25,6 +25,9 @@ namespace Engine {
     // RaceMenu node overrides (no Papyrus); false = not available, use the old way
     bool NodeFloat(RE::Actor* a, const char* node, int key, float value);
     bool NodeRemove(RE::Actor* a, const char* node, int key, int index);
+    bool NodeString(RE::Actor* a, const char* node, int key, int index, const std::string& s, bool persist);   // 2.7.4 (false = no RaceMenu interface)
+    bool AddOverlaysNow(RE::Actor* a);                                                                          // 2.7.4
+    bool NodeScale(RE::Actor* a, bool female, const char* node, const char* name, float scale, bool remove);   // 2.7.4: RaceMenu node scale + update
     bool RingDirect();
     void BodyMorph(RE::Actor* a, const char* name, const char* key, float v);
     void ClearMorphKey(RE::Actor* a, const char* key);

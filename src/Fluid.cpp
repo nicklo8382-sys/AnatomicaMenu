@@ -1968,7 +1968,8 @@ namespace {
                 if (!slot) {
                     if (!a->IsPlayerRef() && Now() - F.askedAt > 60.0) {   // an NPC only gets RaceMenu's paint slots when asked for them
                         F.askedAt = Now();
-                        if (auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton()) {
+                        if (Engine::AddOverlaysNow(a)) {   // 2.7.4: no Papyrus
+                        } else if (auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton()) {
                             RE::TESObjectREFR* ref = a;
                             RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> cb;
                             vm->DispatchStaticCall("NiOverride", "AddOverlays", RE::MakeFunctionArguments(std::move(ref)), cb);

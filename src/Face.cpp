@@ -139,26 +139,7 @@ namespace Face {
         }
         bool Male(RE::Actor* a) { auto* b = a ? a->GetActorBase() : nullptr; return b && b->GetSex() == RE::SEX::kMale; }
         RE::NiAVObject* Bone(RE::Actor* a, const char* n) { auto* r = a ? a->Get3D(false) : nullptr; return r ? r->GetObjectByName(RE::BSFixedString(n)) : nullptr; }
-        // 2.7d: SMP Head - DeepFit 0.6.9g+ hands out the middle of his lips and his face's forward (DeepFit_MouthFrame)
-        bool DeepFitMouth(RE::Actor* a, RE::NiPoint3& mouth, RE::NiPoint3* fwd) {
-            using Fn = bool (*)(RE::Actor*, float*, float*, float*);
-            static Fn fn = nullptr;
-            static bool tried = false;
-            if (!tried) {
-                if (auto m = REX::W32::GetModuleHandleW(L"DeepFit.dll")) fn = reinterpret_cast<Fn>(REX::W32::GetProcAddress(m, "DeepFit_MouthFrame"));
-                tried = true;
-            }
-            float c[3], f[3];
-            if (!fn || !a || !fn(a, c, f, nullptr)) return false;
-            mouth = {c[0], c[1], c[2]};
-            if (fwd) {
-                *fwd = {f[0], f[1], f[2]};
-                if (fwd->Unitize() < 1e-3f) return false;
-            }
-            return true;
-        }
         bool MouthOf(RE::Actor* a, RE::NiPoint3& mouth, RE::NiPoint3& fwd) {
-            if (DeepFitMouth(a, mouth, &fwd)) return true;   // 2.7d: SMP Head - DeepFit knows where his lips really are (open round the shaft)
             auto* head = Bone(a, "NPC Head [Head]");
             auto* magic = Bone(a, "NPC Head MagicNode [Hmag]");
             if (!head || !magic) return false;
@@ -189,9 +170,15 @@ namespace Face {
         const char* Level(float e) { return e < 0.05f ? "never" : e < 1.0f ? "new to it" : e < 4.0f ? "used to it" : "practised"; }
 
         void ThroatScale(RE::Actor* a, float k) {   // neck scaled up, the head scaled back down (NiOverride, through Papyrus)
-            auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
-            if (!vm || !a) return;
+            if (!a) return;
             const bool fem = !Male(a);
+            // 2.7.4: straight through RaceMenu's transform interface when it is there (no Papyrus queue)
+            if (Engine::NodeScale(a, fem, "NPC Neck [Neck]", "Anatomica", 1.0f + k, k <= 0.001f)) {
+                Engine::NodeScale(a, fem, "NPC Head [Head]", "Anatomica", 1.0f / (1.0f + k), k <= 0.001f);
+                return;
+            }
+            auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
+            if (!vm) return;
             RE::BSTSmartPointer<RE::BSScript::IStackCallbackFunctor> cb;
             auto call = [&](const char* fn, const char* node, float s, bool remove) {
                 RE::TESObjectREFR* ref = a;
@@ -303,9 +290,6 @@ namespace Face {
         void Scan(float dt) {
             Factions();
             std::lock_guard lk(g_mx);
-            // 2.7d: with SMP Head - DeepFit installed, "Leave the mouth to SMP Head - DeepFit" is switched on by itself (once a game start)
-            static bool autoDeepFit = false;
-            if (!autoDeepFit && DeepFitHere()) { autoDeepFit = true; g.toDeepFit = true; }
             const double now = Now();
             if (!g.on || !g_mouthF || !g_cockF) {
                 for (auto& [id, s] : g_st) { s.jawTarget = 0.0f; s.gagUntil = 0.0; }
@@ -361,7 +345,7 @@ namespace Face {
                     const float forceK = g.gagByForce ? 1.0f + g.gagForce * ((0.35f + 1.25f * s.force) - 1.0f) : 1.0f;
                     if (deep && !s.deep && g.gag && now > s.gagUntil + 1.0 && Rand() < g.gagChance * ExpK(a->GetFormID()) * (0.6f + 0.6f * k) * forceK) {
                         s.gagUntil = now + g.gagTime;
-                        if (g.gagSound && !DeepFitHere()) Sounds::Play("gag", a, g.gagVol * (0.8f + 0.4f * s.force));   // (nothing when the folder is empty; 2.7e: SMP Head - DeepFit plays the gag sound itself)
+                        if (g.gagSound) Sounds::Play("gag", a, g.gagVol * (0.8f + 0.4f * s.force));   // (nothing when the folder is empty)
                         ToDeepFit("DeepFit_Gag", a, 0.6f + 0.6f * s.force);
                         ++g_exp[a->GetFormID()].gags;
                         if (g.looks && g.tears) { auto& L = g_look[a->GetFormID()]; L.v[Fluid::kTears] = std::min(1.0f, L.v[Fluid::kTears] + 0.35f); }
@@ -470,7 +454,6 @@ namespace Face {
     void Install() { std::thread(Loop).detach(); }
     void Swallowed(RE::Actor* recv, float loads) {
         if (!recv || loads <= 0.0f) return;
-        if (DeepFitHere()) ToDeepFit("DeepFit_Finish", recv, loads);   // 2.7d: SMP Head - DeepFit shows the finish in his mouth (spill, strings)
         std::lock_guard lk(g_mx);
         if (g.on && g.looks && g.lipWet) { auto& L = g_look[recv->GetFormID()]; L.v[Fluid::kLipWet] = 1.0f; L.wetUntil = Now() + g.lipWetSecs * 1.5f; }
         g_swallowAt[recv->GetFormID()] = Now();
@@ -710,7 +693,7 @@ namespace Face {
                             if (Tr::SliderFloat("How much it matters", &f, 0.0f, 200.0f, "%.0f%%")) { g.gagForce = f / 100.0f; ch = true; }
                         }
                         ch |= Tr::Checkbox("Gag sounds", &g.gagSound);
-                        Help("WAV files in Data\\Sound\\Fx\\Anatomica\\gag (any names; add or replace them) - one plays when he gags, louder when it is rough. None are included yet. With SMP Head - DeepFit installed, DeepFit plays the gag sound instead (its own, or these when it has none) - Anatomica stays quiet so there are never two.");
+                        Help("WAV files in Data\\Sound\\Fx\\Anatomica\\gag (any names; add or replace them) - one plays when he gags, louder when it is rough. None are included yet.");
                         if (g.gagSound) {
                             ch |= Tr::SliderFloat("Gag volume", &g.gagVol, 0.0f, 2.0f, "x%.1f");
                             Tr::TextDisabled("%s", Lang::Fmt("{} gag sound files found", Sounds::Count("gag")).c_str());
@@ -831,12 +814,6 @@ namespace Face {
         }
         if (ch) Colour::SaveNow();
     }
-    // 2.7d: for SMP Head - DeepFit - how practised he is at it (1 new .. 0.15 practised; 0.6 with experience off)
-    float OralExpK(RE::Actor* a) {
-        if (!a) return 0.6f;
-        std::lock_guard lk(g_mx);
-        return ExpK(a->GetFormID());
-    }
 }
 
 // ---- for OStrands 0.8.0.8+ (it looks this up in AnatomicaMenu.dll): this much of a finish in his mouth was swallowed
@@ -848,10 +825,6 @@ extern "C" {
     // 2.7a: for DeepFit - the shape family of this man's schlong (During::BulgeShape: 6 ridged, 7 segmented, ...)
     __declspec(dllexport) int Anatomica_ShaftShape(RE::Actor* top) {
         return top ? During::AutoShape(top) : 0;
-    }
-    // 2.7d: SMP Head - DeepFit: how practised he is at sucking (1 new to it .. 0.15 practised) - a practised man spills less
-    __declspec(dllexport) float Anatomica_OralExpK(RE::Actor* recv) {
-        return Face::OralExpK(recv);
     }
     // 2.6j: OStrands 0.8.0.8+: a blowjob finish pulled out onto his face
     __declspec(dllexport) void Anatomica_Facial(RE::Actor* recv, RE::Actor* giver, float loads) {

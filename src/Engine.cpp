@@ -55,6 +55,7 @@ namespace {
     SKEE::IBodyMorphInterface* g_morph = nullptr;
     SKEE::IOverrideInterface* g_ovr = nullptr;
     SKEE::IOverlayInterface* g_ovl = nullptr;
+    SKEE::INiTransformInterface* g_xf = nullptr;   // 2.7.4: node scales (the throat) without Papyrus
     std::uint32_t g_vMorph = 0, g_vOvr = 0, g_vOvl = 0;
     bool g_asked = false;
 
@@ -1350,6 +1351,7 @@ namespace {
         auto& t = g_askedOverlays[a->GetFormID()];
         if (t > 0.0 && Now() - t < 60.0) return;
         t = Now();
+        if (g_ovl) { g_ovl->AddOverlays(a, true); return; }   // 2.7.4: straight through RaceMenu's interface (no Papyrus)
         auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
         if (!vm) return;
         RE::TESObjectREFR* ref = a;
@@ -1802,6 +1804,9 @@ namespace Engine {
             g_vOvl = p->GetVersion();
             if (g_vOvl >= 2) g_ovl = static_cast<SKEE::IOverlayInterface*>(p);
         }
+        if (auto* p = msg.interfaceMap->QueryInterface("NiTransform")) {   // 2.7.4
+            if (p->GetVersion() >= 3) g_xf = static_cast<SKEE::INiTransformInterface*>(p);
+        }
         logger::info("Anatomica engine: RaceMenu BodyMorph v{} {}, Override v{} {}, Overlay v{} -> mode {}", g_vMorph, g_morph ? "used" : "not used",
                      g_vOvr, g_ovr ? "used" : "not used", g_vOvl, Mode());
     }
@@ -1946,6 +1951,25 @@ namespace Engine {
     bool NodeRemove(RE::Actor* a, const char* node, int key, int index) {
         if (!g_ovr || !a) return false;
         Remove(a, node, key, index);
+        return true;
+    }
+
+    // 2.7.4: the rest of what used to go through NiOverride's Papyrus functions, straight through RaceMenu's interfaces
+    bool NodeString(RE::Actor* a, const char* node, int key, int index, const std::string& s, bool persist) {
+        if (!g_ovr || !a) return false;
+        PutStr(a, node, key, index, s, persist);
+        return true;
+    }
+    bool AddOverlaysNow(RE::Actor* a) {
+        if (!g_ovl || !a) return false;
+        g_ovl->AddOverlays(a, true);
+        return true;
+    }
+    bool NodeScale(RE::Actor* a, bool female, const char* node, const char* name, float scale, bool remove) {
+        if (!g_xf || !a) return false;
+        if (remove) g_xf->RemoveNodeTransformScale(a, false, female, node, name);
+        else g_xf->AddNodeTransformScale(a, false, female, node, name, scale);
+        g_xf->UpdateNodeTransforms(a, false, female, node);
         return true;
     }
 }
