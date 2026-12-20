@@ -58,10 +58,21 @@ namespace {
         bool touched = false;    // bones currently offset by us
         bool logged = false;
         RE::NiPoint3 rest[kBones];
+        // 2.7.4 Direct: the opening carried by the bones themselves (instead of the body morphs)
+        bool direct = false;
+        float openT = 0.0f, open = 0.0f, poutT = 0.0f, pout = 0.0f, sinceDirect = 0.0f;
+        RE::NiPoint3 off[kBones];              // what each bone should be moved by now, in his skin space
+        RE::NiPoint3 base[kBones], wrote[kBones];
+        bool dTouched = false, dLogged = false;
     };
+    // the Pout morph: the rim drawn out along the canal, 0.86 units on average per 1.0 (out of the body)
+    const RE::NiPoint3 kOut{0.0f, -0.7660f, -0.6428f};
+    constexpr float kP = 1.22f;   // bone units per 1.0 of Pout (the rim's vertices follow the bones at ~0.7)
+    std::atomic<int> g_directN{0};
 
     std::mutex g_lock;
     std::unordered_map<RE::FormID, State> g_states;
+    void CountDirect() { int n = 0; for (auto& [id, st] : g_states) if (st.direct) ++n; g_directN = n; }   // (under g_lock)
     std::mt19937 g_rng{std::random_device{}()};
 
     constexpr float kAttack = 0.25f, kHoldTop = 0.08f, kRelease = 1.6f;
@@ -140,6 +151,23 @@ namespace {
 
             float c[kBones];
             Closure(s, breathAmp, c);
+            if (s.direct) {   // 2.7.4: the bones are written when he is posed (OnPosed); here only what they should carry
+                s.sinceDirect += dt;
+                const float kd = 1.0f - std::exp(-dt / 0.06f);
+                s.open += (s.openT - s.open) * kd;
+                s.pout += (s.poutT - s.pout) * kd;
+                for (int b = 0; b < kBones; ++b) {
+                    const float amt = kA * (s.open - s.g * c[b]);   // out by the opening, in by the breathing / clench
+                    const RE::NiPoint3 d = Dir(b);
+                    s.off[b] = {d.x * amt + kOut.x * kP * s.pout, d.y * amt + kOut.y * kP * s.pout, d.z * amt + kOut.z * kP * s.pout};
+                }
+                if (s.sinceDirect > 3.0f) {   // nobody asked for a while: let it go back (OnPosed puts the bones back)
+                    s.openT = 0.0f; s.poutT = 0.0f;
+                    if (s.open < 0.002f && std::abs(s.pout) < 0.002f && !s.dTouched) { s.direct = false; CountDirect(); }
+                }
+                ++it;
+                continue;
+            }
             const bool active = s.g > 0.002f && (c[LB] > 0.0005f || c[LT] > 0.0005f);
             if (!active && !s.touched) {          // nothing to do: don't even look the bones up
                 if (stale) { it = g_states.erase(it); continue; }
@@ -295,11 +323,89 @@ namespace Wink {
         return it == g_states.end() ? 0.0f : it->second.g;
     }
 
+    // ---- 2.7.4 Direct ------------------------------------------------------------------------------------------
+    void SetDirect(RE::Actor* a, float open, float pout, float wink) {
+        if (!a) return;
+        const float tender = Colour::TenderLevel(a->GetFormID());
+        g_sensBreath = Colour::SensBreath();
+        g_sensClench = Colour::SensClench();
+        std::lock_guard lk(g_lock);
+        auto found = g_states.find(a->GetFormID());
+        if (found == g_states.end() && open < 0.002f && std::abs(pout) < 0.002f && wink < 0.01f) return;
+        auto& s = g_states[a->GetFormID()];
+        if (found == g_states.end()) {
+            std::uniform_real_distribution<float> ph(0.0f, 6.2831853f);
+            for (auto& p : s.phase) p = ph(g_rng);
+        }
+        if (!s.direct) {
+            s.direct = true; CountDirect();
+            if (s.touched) s.touched = false;   // (the old way's offsets: OnPosed takes the bones as it finds them)
+            if (!s.dLogged) { s.dLogged = true; logger::info("Anatomica direct: moving the rim of {} with its bones (no body rebuilds)", a->GetName()); }
+        }
+        s.openT = std::clamp(open, 0.0f, 5.0f);
+        s.poutT = std::clamp(pout, -2.0f, 2.0f);
+        s.gTarget = std::max(0.0f, wink);
+        s.sinceSet = 0.0f;
+        s.sinceDirect = 0.0f;
+        s.tender = tender;
+    }
+    void StopDirect(RE::FormID id) {
+        std::lock_guard lk(g_lock);
+        auto it = g_states.find(id);
+        if (it == g_states.end()) return;
+        it->second.openT = 0.0f; it->second.poutT = 0.0f; it->second.sinceDirect = 10.0f;
+    }
+    bool AnyDirect() { return g_directN.load(std::memory_order_relaxed) > 0; }
+    float DirectOpen(RE::FormID id) {
+        std::lock_guard lk(g_lock);
+        auto it = g_states.find(id);
+        return (it == g_states.end() || !it->second.direct) ? 0.0f : it->second.open;
+    }
+    // Right after the game has posed him (his animation update). Whatever is on the bones now is the pose (the
+    // animation, PPA, physics) - unless it is exactly what we wrote last time, in which case nobody touched them and
+    // what was under it still counts. Our move goes on top, and the bones' world transforms follow at once.
+    void OnPosed(RE::Actor* a) {
+        if (!a) return;
+        std::lock_guard lk(g_lock);
+        auto it = g_states.find(a->GetFormID());
+        if (it == g_states.end() || !it->second.direct) return;
+        auto& s = it->second;
+        RE::NiAVObject* root = a->Get3D(false);
+        RE::NiAVObject* nodes[kBones] = {};
+        bool ok = root != nullptr;
+        for (int b = 0; ok && b < kBones; ++b) { nodes[b] = root->GetObjectByName(kBoneNames[b]); ok = nodes[b] && nodes[b]->parent; }
+        if (!ok) { s.dTouched = false; return; }
+        auto same = [](const RE::NiPoint3& x, const RE::NiPoint3& y) { return std::abs(x.x - y.x) < 1e-4f && std::abs(x.y - y.y) < 1e-4f && std::abs(x.z - y.z) < 1e-4f; };
+        bool any = false;
+        for (int b = 0; b < kBones; ++b) if (std::abs(s.off[b].x) + std::abs(s.off[b].y) + std::abs(s.off[b].z) > 1e-4f) { any = true; break; }
+        const auto& rw = root->world;
+        RE::NiUpdateData ud{};
+        for (int b = 0; b < kBones; ++b) {
+            const RE::NiPoint3 cur = nodes[b]->local.translate;
+            if (!s.dTouched || !same(cur, s.wrote[b])) s.base[b] = cur;   // freshly posed (or first time): that is the pose
+            RE::NiPoint3 l{};
+            if (any) {
+                RE::NiPoint3 w = Mul(rw.rotate, s.off[b]);
+                w.x *= rw.scale; w.y *= rw.scale; w.z *= rw.scale;
+                const auto& pw = nodes[b]->parent->world;
+                l = MulT(pw.rotate, w);
+                const float inv = pw.scale > 1e-6f ? 1.0f / pw.scale : 1.0f;
+                l.x *= inv; l.y *= inv; l.z *= inv;
+            }
+            const RE::NiPoint3 want{s.base[b].x + l.x, s.base[b].y + l.y, s.base[b].z + l.z};
+            if (!same(want, cur)) { nodes[b]->local.translate = want; nodes[b]->UpdateWorldData(&ud); }
+            s.wrote[b] = want;
+        }
+        s.dTouched = any;
+        if (!any && s.openT <= 0.0f && std::abs(s.poutT) <= 0.0f && s.sinceDirect > 3.0f) { s.direct = false; CountDirect(); }
+    }
+
     void Reset() {
         // a save was loaded: bones come fresh from the new 3D, forget everything
         {
             std::lock_guard lk(g_lock);
             g_states.clear();
+            g_directN = 0;
         }
         Colour::Reset();
     }

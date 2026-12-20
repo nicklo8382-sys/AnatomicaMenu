@@ -26,6 +26,7 @@ namespace Engine {
     bool NodeFloat(RE::Actor* a, const char* node, int key, float value);
     bool NodeRemove(RE::Actor* a, const char* node, int key, int index);
     bool NodeString(RE::Actor* a, const char* node, int key, int index, const std::string& s, bool persist);   // 2.7.4 (false = no RaceMenu interface)
+    std::vector<std::pair<RE::Actor*, RE::Actor*>> TakenNow(RE::Actor* giver, double within);   // 2.7.4: (receiver, giver) pairs; giver null = any
     bool AddOverlaysNow(RE::Actor* a);                                                                          // 2.7.4
     bool NodeScale(RE::Actor* a, bool female, const char* node, const char* name, float scale, bool remove);   // 2.7.4: RaceMenu node scale + update
     bool RingDirect();
@@ -47,6 +48,8 @@ namespace Engine {
         bool colourSmart = true;    // colour pass: only men showing, only on a change
         float colourFull = 120.0f;  // ... men showing looked at again this often anyway (s); dressed men only when they undress
         bool log = true;            // timing line in the log once a minute
+        bool direct = true;         // 2.7.4: the rim's opening and pout moved with its bones (no body rebuilds); off = Classic (morphs)
+        bool fitGirth = true;       // 2.7.4 (Direct): the hole opened to fit the real thickness of whoever is in him, where PPA stops short
     };
     PerfSettings& Perf();
     bool PerfSection();                           // its menu section (true = changed)

@@ -863,6 +863,8 @@ namespace {
                 p.colourSmart = ini.GetBoolValue("Performance", "ColourOnChange", p.colourSmart);
                 p.colourFull = std::clamp(GetF(ini, "Performance", "ColourAll", p.colourFull), 30.0f, 600.0f);
                 p.log = ini.GetBoolValue("Performance", "TimingLog", p.log);
+                p.direct = ini.GetBoolValue("Performance", "DirectRim", p.direct);      // 2.7.4
+                p.fitGirth = ini.GetBoolValue("Performance", "FitGirth", p.fitGirth);   // 2.7.4
             }
             g.loadDelay = GetF(ini, "Colour", "LoadDelay", g.loadDelay);
             g.scope = static_cast<int>(ini.GetLongValue("Colour", "Scope", g.scope));
@@ -1017,6 +1019,8 @@ namespace {
             ini.SetBoolValue("Performance", "ColourOnChange", p.colourSmart);
             ini.SetDoubleValue("Performance", "ColourAll", p.colourFull);
             ini.SetBoolValue("Performance", "TimingLog", p.log);
+            ini.SetBoolValue("Performance", "DirectRim", p.direct);
+            ini.SetBoolValue("Performance", "FitGirth", p.fitGirth);
         }
         ini.SetDoubleValue("Colour", "LoadDelay", g.loadDelay);
         ini.SetLongValue("Colour", "Scope", g.scope);

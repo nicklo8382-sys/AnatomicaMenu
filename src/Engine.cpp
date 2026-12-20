@@ -419,8 +419,16 @@ namespace {
 
     // the game's own call that poses an actor each frame: ours runs right after it
     struct AnimHook {
-        static void Char(RE::Character* a, float dt) { g_charAnim(a, dt); if (a && g_guideN.load(std::memory_order_relaxed) > 0) SteerNow(a, dt); }
-        static void Player(RE::PlayerCharacter* a, float dt) { g_playerAnim(a, dt); if (a && g_guideN.load(std::memory_order_relaxed) > 0) SteerNow(a, dt); }
+        static void Char(RE::Character* a, float dt) {
+            g_charAnim(a, dt);
+            if (a && g_guideN.load(std::memory_order_relaxed) > 0) SteerNow(a, dt);
+            if (a && Wink::AnyDirect()) Wink::OnPosed(a);   // 2.7.4: the rim bones, on top of this frame's pose
+        }
+        static void Player(RE::PlayerCharacter* a, float dt) {
+            g_playerAnim(a, dt);
+            if (a && g_guideN.load(std::memory_order_relaxed) > 0) SteerNow(a, dt);
+            if (a && Wink::AnyDirect()) Wink::OnPosed(a);   // 2.7.4
+        }
         static inline REL::Relocation<decltype(Char)> g_charAnim;
         static inline REL::Relocation<decltype(Player)> g_playerAnim;
         static void Install() {
@@ -486,6 +494,9 @@ namespace {
         float pulse = 0.0f, bulgeDil = 0.0f;     // thrust pulse; how worked he was while it bulged (lingering)
         float hole = 0.0f, holeSent = -100.0f;
         float beastHole = 0.0f;                  // 2.6q: the hole opened round a beast form's schlong (Anatomica Gape, AnatomicaDuring)
+        bool directFail = false;                 // 2.7.4: his bones did not take the Direct move: the morphs again (this session)
+        float rimRest = 0.0f, failFor = 0.0f;    // 2.7.4: his rim bones' radius at rest (mesh units); how long the bones haven't followed
+        float fitMax = 0.0f, fitR = 0.0f, fitPpa = 0.0f; double fitLogAt = -100.0; RE::FormID fitLogged = 0;   // 2.7.4: for the log
         RE::FormID beastLogged = 0; double beastLogAt = -100.0; float beastMax = 0.0f, beastR = 0.0f; bool beastGuess = false;
         double inLast = -100.0;                  // last time a schlong was found in him by the bones
         bool held = false;                       // kept in by the hold this tick
@@ -675,13 +686,47 @@ namespace {
         s.g = g;
         { std::lock_guard gl(g_gapeMx); g_gape[act->GetFormID()] = g; }
         Wink::SetGapeNow(act, gd);
-        // a clench closes the gape morph itself for a moment (the bones alone get overwritten by anus physics)
-        const float shown = g * (1.0f - std::clamp(Wink::ClosureNow(act->GetFormID()), 0.0f, 0.95f));
+        // 2.7.4 Direct: the opening goes on the rim bones (Wink, below) - the gape morph stays at 0, so no body rebuilds
+        const bool direct = g_perf.direct && !s.directFail && g_morph != nullptr;
         bool update = false;
-        if (std::abs(shown - s.sent) > 0.002f || (shown == 0.0f && s.sent != 0.0f)) {
-            SetMorph(act, "Anatomica Gape", K, shown);
-            s.sent = shown;
-            update = true;
+        if (direct) {
+            if (s.sent != 0.0f) { SetMorph(act, "Anatomica Gape", K, 0.0f); s.sent = 0.0f; update = true; }
+        } else {
+            // a clench closes the gape morph itself for a moment (the bones alone get overwritten by anus physics)
+            const float shown = g * (1.0f - std::clamp(Wink::ClosureNow(act->GetFormID()), 0.0f, 0.95f));
+            if (std::abs(shown - s.sent) > 0.002f || (shown == 0.0f && s.sent != 0.0f)) {
+                SetMorph(act, "Anatomica Gape", K, shown);
+                s.sent = shown;
+                update = true;
+            }
+        }
+        // 2.7.4: his rim bones' radius now (mesh units) and what the Direct move adds to it - for fitting a thick partner
+        // (what PPA has opened him already) and to check the bones really follow
+        float rimNow = -1.0f;
+        const float applied = direct ? Wink::DirectOpen(act->GetFormID()) : 0.0f;
+        if (c.ok) {
+            static const char* kRim[4] = {"NPC LB Anus2", "NPC RB Anus2", "NPC LT Anus2", "NPC RT Anus2"};
+            auto* root = act->Get3D(false);
+            V p[4]; bool ok = root != nullptr;
+            for (int i = 0; ok && i < 4; ++i) { auto* n = Node(root, kRim[i]); ok = n != nullptr; if (ok) p[i] = V(n->world.translate); }
+            if (ok) {
+                const V ctr = (p[0] + p[1] + p[2] + p[3]) * 0.25f;
+                rimNow = (Len(p[0] - ctr) + Len(p[1] - ctr) + Len(p[2] - ctr) + Len(p[3] - ctr)) * 0.25f / c.sc;
+            }
+        }
+        if (rimNow > 0.0f && !partner && !atEntrance && applied < 0.01f && std::abs(s.ringPos) < 0.01f)
+            s.rimRest = s.rimRest > 0.0f ? s.rimRest + (rimNow - s.rimRest) * 0.2f : rimNow;
+        if (direct && rimNow > 0.0f && s.rimRest > 0.0f && !partner && !atEntrance && applied > 0.3f) {
+            // after sex nothing else moves his rim: the bones should carry the whole opening (2 units per 1.0)
+            if (rimNow - s.rimRest < 0.3f * 2.0f * applied) s.failFor += dt; else s.failFor = 0.0f;
+            if (s.failFor > 3.0f) {
+                s.directFail = true;
+                Wink::StopDirect(act->GetFormID());
+                s.sent = -1.0f; s.holeSent = -100.0f; s.poutSent = -100.0f;   // the morphs take over at once
+                logger::warn("Anatomica direct: the rim bones of {} ({:08X}) do not follow (radius {:.2f}, at rest {:.2f}, asked +{:.2f}) - "
+                             "something else holds them; back to the morphs for him this session", act->GetName(), act->GetFormID(),
+                             rimNow, s.rimRest, 2.0f * applied);
+            }
         }
         {   // During sex page: the rim swells into a puffy ring while he is taken, and settles a few seconds after
             const float amt = During::Donut();
@@ -969,7 +1014,28 @@ namespace {
                     g_guide[bo->GetFormID()] = gd2;
                     g_guideN = static_cast<int>(g_guide.size());
                 }
-                if (dw.beastOpen && c.ok && bo && Colossal::BeastForm(bo) != 0) {
+                const bool beast = bo && Colossal::BeastForm(bo) != 0;
+                // 2.7.4 (Direct): anyone thicker than PPA opens him (PPA stops at its widest, the shaft then cut through
+                // the rim) - the hole is opened the rest of the way to his real thickness where it passes the rim
+                if (direct && g_perf.fitGirth && c.ok && bo && !beast) {
+                    float r = Fluid::GirthAt(bo, (c.h + c.a * (0.4f * c.sc)).ni(), c.a.ni());
+                    if (r > 4.5f * c.sc) r = -1.0f;   // a slanted slice reads far too thick
+                    if (r > 0.0f && rimNow > 0.0f && s.rimRest > 0.0f) {
+                        constexpr float kRest = 0.5f;
+                        const float ppa = std::max(0.0f, rimNow - s.rimRest - 2.0f * applied);   // what PPA has opened him already
+                        want = std::clamp((r / c.sc * dw.beastFit - kRest - ppa) / 2.0f, 0.0f, 4.0f);
+                        s.fitMax = std::max(s.fitMax, want); s.fitR = std::max(s.fitR, r / c.sc); s.fitPpa = std::max(s.fitPpa, ppa);
+                    }
+                    if ((bo->GetFormID() != s.fitLogged || now - s.fitLogAt > 20.0) && s.fitMax > 0.0f) {
+                        const char* an = act->GetDisplayFullName();
+                        const char* bn = bo->GetDisplayFullName();
+                        logger::info("Anatomica fit: {} round {} ({:08X}) - schlong up to {:.1f} units across at the hole, PPA opened him up to "
+                                     "+{:.2f}, Anatomica opened the rest: up to {:.2f} (fit {:.0f}%)", an ? an : "?", bn ? bn : "?", bo->GetFormID(),
+                                     s.fitR * 2.0f, s.fitPpa, s.fitMax, dw.beastFit * 100.0f);
+                        s.fitLogged = bo->GetFormID(); s.fitLogAt = now; s.fitMax = 0.0f; s.fitR = 0.0f; s.fitPpa = 0.0f;
+                    }
+                }
+                if (dw.beastOpen && c.ok && beast) {
                     float r = Fluid::GirthAt(bo, (c.h + c.a * (0.4f * c.sc)).ni(), c.a.ni());
                     bool guess = false;
                     if (r > 4.5f * c.sc) r = -1.0f;   // 2.6s: a slice across him at a slant (he was off to the side) reads far too thick
@@ -996,9 +1062,16 @@ namespace {
                 ease(s.beastHole, want, 0.15f, want > 0.0f ? 0.3f : 0.5f);   // opens on the push, closes on the pull-out
                 if (s.beastHole < 0.005f && want == 0.0f) s.beastHole = 0.0f;
             }
-            send("Anatomica Gape", s.beastHole, s.holeSent);   // 0 unless a beast form is in him (2.4 test builds used it for every man)
+            if (direct) {   // 2.7.4: the opening (after sex, round a beast, round a thick one) and the pout on the rim bones
+                if (s.holeSent != 0.0f) send("Anatomica Gape", 0.0f, s.holeSent);
+                if (s.poutSent != 0.0f) send("Anatomica Pout", 0.0f, s.poutSent);
+                if (g + s.beastHole > 0.002f || std::abs(s.ringPos) > 0.002f || gd > 0.01f || applied > 0.002f)
+                    Wink::SetDirect(act, g + s.beastHole, s.ringPos, gd);
+            } else {
+                send("Anatomica Gape", s.beastHole, s.holeSent);   // 0 unless a beast form is in him (2.4 test builds used it for every man)
+                send("Anatomica Pout", s.ringPos, s.poutSent);
+            }
             send("Anatomica Canal", s.canal, s.canalSent);
-            send("Anatomica Pout", s.ringPos, s.poutSent);
             for (int i = 0; i < kNB; ++i) send(BulgeNames()[i].c_str(), s.bulge[i], s.bulgeSent[i]);
             { std::lock_guard gl(g_gapeMx); g_during[act->GetFormID()] = {tip.ok ? tip.depth : -100.0f, s.canal, s.ringPos, -1.0f, s.held}; }
         }
@@ -1043,6 +1116,20 @@ namespace {
     constexpr const char* kBlendBase = "textures\\actors\\character\\male\\Anatomica\\colours\\anatomica_blend_base.dds";
     constexpr const char* kBlendOrig = "Actors\\Character\\Overlays\\Anatomica\\anatomica_blend.dds";
 
+    std::string TintedRing(int rgb);   // (below)
+    std::string Lower(std::string x);   // (below)
+    // 2.7.4: the game draws no tint on these body paints (RaceMenu's tint override, key 7, leaves the white base white),
+    // so a colour goes into the ring's texture instead - the same coloured copies the older-RaceMenu path uses.
+    // swap 1 = his colour as it is (on the white base); swap 0 = his colour over the installed pink ring.
+    // "" = not ready yet (being made) or it cannot be made: the caller keeps what he has.
+    std::string BakedRing(int col, int swap) {
+        if (col < 0) return {};
+        int r = (col >> 16) & 255, g = (col >> 8) & 255, b = col & 255;
+        if (swap != 1) { r = r * 239 / 255; g = g * 166 / 255; b = b * 173 / 255; }   // the installed ring's own pink, tinted
+        const std::string tt = TintedRing((r << 16) | (g << 8) | b);
+        if (tt.empty() || tt[0] == '\x01') return {};
+        return tt;
+    }
     // the RaceMenu body paint slot that holds Anatomica's ring: tint it, put it back, or add one
     void BlendOne(RE::Actor* a, int col, int swap, int add) {
         if (!g_ovl) return;
@@ -1058,9 +1145,11 @@ namespace {
         }
         if (found < 0) {   // no ring on him: add one in a free slot (NPC ring option)
             if (add < 0 || freeSlot < 0) return;
+            const std::string baked = BakedRing(add, 1);   // 2.7.4
+            if (baked.empty()) return;   // its colour is still being made: added on a later pass
             const std::string node = std::format("Body [Ovl{}]", freeSlot);
-            PutStr(a, node.c_str(), 9, 0, kBlendBase);
-            PutInt(a, node.c_str(), 7, add);
+            PutStr(a, node.c_str(), 9, 0, baked);
+            PutInt(a, node.c_str(), 7, 0xFFFFFF);
             PutFloat(a, node.c_str(), 8, 0.999f);   // 0.999 = a ring Anatomica added
             return;
         }
@@ -1073,16 +1162,20 @@ namespace {
             }
             col = -1;
         }
-        const bool isBase = cur.find("blend_base") != std::string::npos;
+        const bool isBase = cur.find("blend_base") != std::string::npos || cur.find("blend_tint_") != std::string::npos;   // 2.7.4: or a coloured copy
         if (col == -3) { if (!isBase) return; col = -1; }
         if (col < 0) {
             if (isBase) PutStr(a, node.c_str(), 9, 0, kBlendOrig);
             PutInt(a, node.c_str(), 7, 0xFFFFFF);
             return;
         }
-        if (swap == 1) { if (!isBase) PutStr(a, node.c_str(), 9, 0, kBlendBase); }
-        else if (isBase) PutStr(a, node.c_str(), 9, 0, kBlendOrig);
-        PutInt(a, node.c_str(), 7, col);
+        // 2.7.4: the colour in the texture (a tint on the white base drew a white ring); nothing changes while it is made
+        const std::string baked = BakedRing(col, swap);
+        if (baked.empty()) return;
+        static std::unordered_map<RE::FormID, std::string> sent;   // put on once a session too (the file may have been made again since)
+        auto& last = sent[a->GetFormID()];
+        if (last != baked || Lower(cur).find(Lower(baked).substr(9)) == std::string::npos) { PutStr(a, node.c_str(), 9, 0, baked); last = baked; }
+        PutInt(a, node.c_str(), 7, 0xFFFFFF);
     }
 
     void CumOverlayOne(RE::Actor* a, int level, int col, float alpha);   // (below: it needs the paint-slot helpers)
@@ -1877,6 +1970,20 @@ namespace Engine {
                  "undressing are picked up straight away anyway; dressed men aren't looked at again until they undress.");
             ImGuiMCP::Unindent();
         }
+        // 2.7.4
+        ch |= Tr::Checkbox("Move the rim with its bones (Direct)", &p.direct);
+        help("On (recommended): the gape, the opening round a beast or a thick partner and the rim drawn along with each "
+             "stroke are moved with the rim's own bones every frame - smooth, and no body rebuilds. If something else holds "
+             "his rim bones still, Anatomica notices and uses the body shapes for him instead (the log says so).\n"
+             "Off (Classic): the body shapes, as before 2.7.4 - every change rebuilds his body.");
+        if (p.direct) {
+            ImGuiMCP::Indent();
+            ch |= Tr::Checkbox("Open to the real thickness of whoever is in him", &p.fitGirth);
+            help("PPA stops opening him at its widest, and a thicker schlong then cut through the rim. On: the hole opens the "
+                 "rest of the way to fit him, measured where his shaft passes the rim (a knot or a flare opens it as it goes "
+                 "through). How snug uses the same setting as for werewolves: \"How snug round them\" on the During sex page.");
+            ImGuiMCP::Unindent();
+        }
         ch |= Tr::Checkbox("Timing line in the log once a minute", &p.log);
         help("AnatomicaMenu.log: how long Anatomica's update takes, how many men got fast / slow / no updates, body "
              "rebuilds and the colour pass.");
@@ -1952,6 +2059,22 @@ namespace Engine {
         if (!g_ovr || !a) return false;
         Remove(a, node, key, index);
         return true;
+    }
+
+    // 2.7.4: who is being taken by this giver right now (inside him, or his hips at his within the last 'within' seconds) -
+    // the climax events come straight to the DLL and are matched to the receivers this way (no script needed)
+    std::vector<std::pair<RE::Actor*, RE::Actor*>> TakenNow(RE::Actor* giver, double within) {
+        std::vector<std::pair<RE::Actor*, RE::Actor*>> out;
+        const double now = Now();
+        std::lock_guard lk(g_mx);
+        for (auto& [id, s] : g_st) {
+            if (!s.lastP || now - s.partnerNear > within) continue;
+            if (giver && s.lastP != giver->GetFormID()) continue;
+            auto* r = RE::TESForm::LookupByID<RE::Actor>(id);
+            auto* p = giver ? giver : RE::TESForm::LookupByID<RE::Actor>(s.lastP);
+            if (r && p && r != p) out.emplace_back(r, p);
+        }
+        return out;
     }
 
     // 2.7.4: the rest of what used to go through NiOverride's Papyrus functions, straight through RaceMenu's interfaces
