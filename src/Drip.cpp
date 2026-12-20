@@ -536,7 +536,14 @@ namespace {
         AddLoad(recv->GetFormID(), col, key, AmountFor(s, giver));
     }
 
-    bool NeedEvents(RE::StaticFunctionTag*) { return g_needEvents.exchange(false); }
+    // 2.7.4: the script registers for the climax events only when the DLL can't hear them all itself: no RaceMenu
+    // interface (the script runs the gape then), or SLSO installed (its per-actor event reaches scripts only)
+    bool ScriptNeedsEvents() {
+        if (Engine::Mode() == 0) return true;
+        auto* dh = RE::TESDataHandler::GetSingleton();
+        return dh && dh->LookupModByName("SLSO.esp");
+    }
+    bool NeedEvents(RE::StaticFunctionTag*) { return g_needEvents.exchange(false) && ScriptNeedsEvents(); }
 
     // leg trail for the gape script: [stage (-1 nothing to do, 0 clear, 1-3), side (0 left, 1 right), alpha x100, colour]
     // the leg trail used to be a RaceMenu overlay applied by the script; it is a mesh now. This only tells
@@ -808,6 +815,18 @@ namespace {
         RE::BSEventNotifyControl ProcessEvent(const SKSE::ModCallbackEvent* e, RE::BSTEventSource<SKSE::ModCallbackEvent>*) override {
             if (!e) return RE::BSEventNotifyControl::kContinue;
             const std::string_view name = e->eventName.c_str() ? e->eventName.c_str() : "";
+            // 2.7.4: the climax events straight to the DLL (the gape script no longer has to listen for them): OStim's
+            // ostim_actor_orgasm (sender = the one finishing, numArg = the thread) and SexLab's OrgasmStart (strArg = the
+            // thread). The receiver is whoever the gape engine has him in right now. SLSO's own per-actor event can only
+            // be heard by a script, so with SLSO installed the script still listens as before (doubles are ignored).
+            if (Engine::Mode() > 0 && (name == "ostim_actor_orgasm" || name == "OrgasmStart")) {
+                const bool ostim = name == "ostim_actor_orgasm";
+                RE::Actor* giver = ostim && e->sender ? e->sender->As<RE::Actor>() : nullptr;
+                if (!ostim || giver) {
+                    const int ck = ostim ? static_cast<int>(e->numArg) + 1 : 1000 + std::atoi(e->strArg.c_str() ? e->strArg.c_str() : "0");
+                    for (auto& [recv, by] : Engine::TakenNow(giver, 3.0)) DripClimax(nullptr, recv, by, ck);   // (takes our lock itself)
+                }
+            }
             int key = 0;
             if (name == "ostim_thread_end") key = static_cast<int>(e->numArg) + 1;
             else if (name == "AnimationEnd") key = 1000 + std::atoi(e->strArg.c_str() ? e->strArg.c_str() : "0");

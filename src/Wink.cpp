@@ -36,6 +36,12 @@ namespace {
 
     enum Bone { LB, RB, LT, RT, kBones };
     const char* kBoneNames[kBones] = {"NPC LB Anus2", "NPC RB Anus2", "NPC LT Anus2", "NPC RT Anus2"};
+    // 2.7.4c Direct moves the Anus1 bones (the Anus2 bones' parents): CBPC's anus opening rewrites the Anus2 bones every
+    // frame, so a move put on them was gone before the frame was drawn (0% in the log - the jitter). Nothing is skinned
+    // to Anus1, so moving it moves the Anus2 bones - and the rim - exactly as moving them did, under whatever CBPC adds.
+    const char* kDirectNames[kBones] = {"NPC LB Anus1", "NPC RB Anus1", "NPC LT Anus1", "NPC RT Anus1"};
+    // the butt bones hang off the lower Anus2 bones: they are moved back by the same amount, so the cheeks stay put
+    const char* kButtRoot[2] = {"CME L PreButtRoot", "CME R PreButtRoot"};
 
     RE::NiPoint3 Dir(int b) {
         switch (b) {
@@ -63,6 +69,7 @@ namespace {
         float openT = 0.0f, open = 0.0f, poutT = 0.0f, pout = 0.0f, sinceDirect = 0.0f;
         RE::NiPoint3 off[kBones];              // what each bone should be moved by now, in his skin space
         RE::NiPoint3 base[kBones], wrote[kBones], wroteW[kBones];
+        RE::NiPoint3 bBase[2], bWrote[2];   // 2.7.4c: the butt roots (held back)
         bool dTouched = false, dLogged = false;
         int frames = 0, kept = 0, survived = 0; float diagT = 0.0f;   // 2.7.4b: does our move stay on the bones?
     };
@@ -383,8 +390,9 @@ namespace Wink {
         RE::NiAVObject* root = a->Get3D(false);
         RE::NiAVObject* nodes[kBones] = {};
         bool ok = root != nullptr;
-        for (int b = 0; ok && b < kBones; ++b) { nodes[b] = root->GetObjectByName(kBoneNames[b]); ok = nodes[b] && nodes[b]->parent; }
+        for (int b = 0; ok && b < kBones; ++b) { nodes[b] = root->GetObjectByName(kDirectNames[b]); ok = nodes[b] && nodes[b]->parent; }
         if (!ok) { s.dTouched = false; return; }
+        RE::NiAVObject* butt[2] = {root->GetObjectByName(kButtRoot[0]), root->GetObjectByName(kButtRoot[1])};
         auto same = [](const RE::NiPoint3& x, const RE::NiPoint3& y) { return std::abs(x.x - y.x) < 1e-4f && std::abs(x.y - y.y) < 1e-4f && std::abs(x.z - y.z) < 1e-4f; };
         bool any = false;
         for (int b = 0; b < kBones; ++b) if (std::abs(s.off[b].x) + std::abs(s.off[b].y) + std::abs(s.off[b].z) > 1e-4f) { any = true; break; }
@@ -411,6 +419,26 @@ namespace Wink {
             if (!same(want, cur)) { nodes[b]->local.translate = want; nodes[b]->UpdateWorldData(&ud); }
             s.wrote[b] = want;
             s.wroteW[b] = nodes[b]->world.translate;
+        }
+        // 2.7.4c: the butt roots back by the move of the bone they hang off (LB / RB), in their parent's frame
+        for (int k = 0; k < 2; ++k) {
+            auto* n = butt[k];
+            if (!n || !n->parent) continue;
+            const RE::NiPoint3 cur = n->local.translate;
+            if (!s.dTouched || !same(cur, s.bWrote[k])) s.bBase[k] = cur;
+            RE::NiPoint3 l{};
+            if (any) {
+                const RE::NiPoint3& o = s.off[k == 0 ? LB : RB];
+                RE::NiPoint3 w = Mul(rw.rotate, RE::NiPoint3{-o.x, -o.y, -o.z});
+                w.x *= rw.scale; w.y *= rw.scale; w.z *= rw.scale;
+                const auto& pw = n->parent->world;
+                l = MulT(pw.rotate, w);
+                const float inv = pw.scale > 1e-6f ? 1.0f / pw.scale : 1.0f;
+                l.x *= inv; l.y *= inv; l.z *= inv;
+            }
+            const RE::NiPoint3 want{s.bBase[k].x + l.x, s.bBase[k].y + l.y, s.bBase[k].z + l.z};
+            if (!same(want, cur)) { n->local.translate = want; n->UpdateWorldData(&ud); }
+            s.bWrote[k] = want;
         }
         s.dTouched = any;
         if (!any && s.openT <= 0.0f && std::abs(s.poutT) <= 0.0f && s.sinceDirect > 3.0f) { s.direct = false; CountDirect(); }

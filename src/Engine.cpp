@@ -1043,7 +1043,10 @@ namespace {
                                 const float lip = sum / static_cast<float>(n) / c.sc;            // his lip's radius now (mesh units)
                                 const float target = r / c.sc * 1.02f;   // snug round him (the werewolf "how snug" setting leaves a gaping stretch at its 150% default)
                                 const float err = std::clamp(target - lip, -1.5f, 1.5f);
-                                s.fitOpen = std::clamp(s.fitOpen + 0.5f * err * std::min(1.0f, dt / 0.3f), 0.0f, 4.0f);   // (2 bone units widen the lip ~1:1 here)
+                                // (2 bone units widen the lip ~1:1 here; never more than the whole shaft would need from a shut hole -
+                                // if the bones are not taking the move, it must not wind up to the limit and burst open later)
+                                const float cap = std::max(0.0f, (target - 0.5f) / 2.0f + 0.3f);
+                                s.fitOpen = std::clamp(s.fitOpen + 0.5f * err * std::min(1.0f, dt / 0.3f), 0.0f, std::min(4.0f, cap));
                                 fitting = true;
                                 s.fitMax = std::max(s.fitMax, s.fitOpen); s.fitR = std::max(s.fitR, r / c.sc); s.fitPpa = std::max(s.fitPpa, lip);
                             }
