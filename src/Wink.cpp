@@ -67,6 +67,7 @@ namespace {
         // 2.7.4 Direct: the opening carried by the bones themselves (instead of the body morphs)
         bool direct = false;
         float openT = 0.0f, open = 0.0f, poutT = 0.0f, pout = 0.0f, sinceDirect = 0.0f;
+        float fitT[kBones]{}, fit[kBones]{};   // 2.7.4d: each bone's own extra opening (the shaft's shape on its side)
         RE::NiPoint3 off[kBones];              // what each bone should be moved by now, in his skin space
         RE::NiPoint3 base[kBones], wrote[kBones], wroteW[kBones];
         RE::NiPoint3 bBase[2], bWrote[2];   // 2.7.4c: the butt roots (held back)
@@ -165,21 +166,22 @@ namespace {
                 // bones glide instead of stepping 12 times a second
                 s.open += (s.openT - s.open) * (1.0f - std::exp(-dt / 0.14f));
                 s.pout += (s.poutT - s.pout) * (1.0f - std::exp(-dt / 0.10f));
+                for (int b = 0; b < kBones; ++b) s.fit[b] += (s.fitT[b] - s.fit[b]) * (1.0f - std::exp(-dt / 0.14f));
                 s.diagT += dt;
                 if (s.diagT > 10.0f) {
                     if (s.frames > 30)
-                        logger::info("Anatomica direct: {:08X} - the rim bones were as we left them on {:.0f}% of frames, and our move was still "
-                                     "on them when the frame was drawn on {:.0f}% ({} frames; low numbers = something else rewrites them)",
-                                     it->first, 100.0f * s.kept / s.frames, 100.0f * s.survived / s.frames, s.frames);
+                        logger::info("Anatomica direct: {:08X} - the rim's bones were as we left them on {:.0f}% of frames ({} frames; a low "
+                                     "number = something else rewrites them)", it->first, 100.0f * s.kept / s.frames, s.frames);
                     s.diagT = 0.0f; s.frames = s.kept = s.survived = 0;
                 }
                 for (int b = 0; b < kBones; ++b) {
-                    const float amt = kA * (s.open - s.g * c[b]);   // out by the opening, in by the breathing / clench
+                    const float amt = kA * (s.open + s.fit[b] - s.g * c[b]);   // out by the opening (and its side's fit), in by the breathing / clench
                     const RE::NiPoint3 d = Dir(b);
                     s.off[b] = {d.x * amt + kOut.x * kP * s.pout, d.y * amt + kOut.y * kP * s.pout, d.z * amt + kOut.z * kP * s.pout};
                 }
                 if (s.sinceDirect > 3.0f) {   // nobody asked for a while: let it go back (OnPosed puts the bones back)
                     s.openT = 0.0f; s.poutT = 0.0f;
+                    for (auto& f : s.fitT) f = 0.0f;
                     if (s.open < 0.002f && std::abs(s.pout) < 0.002f && !s.dTouched) { s.direct = false; CountDirect(); }
                 }
                 ++it;
@@ -365,6 +367,24 @@ namespace Wink {
         s.sinceSet = 0.0f;
         s.sinceDirect = 0.0f;
         s.tender = tender;
+    }
+    void SetDirectFit(RE::Actor* a, const RE::NiPoint3& rt, const RE::NiPoint3& up, const float fit[4]) {
+        if (!a) return;
+        auto* root = a->Get3D(false);
+        if (!root) return;
+        const RE::NiPoint3 dirs[4] = {rt, up, {-rt.x, -rt.y, -rt.z}, {-up.x, -up.y, -up.z}};
+        std::lock_guard lk(g_lock);
+        auto it = g_states.find(a->GetFormID());
+        if (it == g_states.end() || !it->second.direct) return;
+        for (int b = 0; b < kBones; ++b) {   // each bone takes the side it opens towards
+            const RE::NiPoint3 w = Mul(root->world.rotate, Dir(b));
+            int best = 0; float bd = -2.0f;
+            for (int k = 0; k < 4; ++k) {
+                const float d = w.x * dirs[k].x + w.y * dirs[k].y + w.z * dirs[k].z;
+                if (d > bd) { bd = d; best = k; }
+            }
+            it->second.fitT[b] = std::clamp(fit[best], 0.0f, 4.0f);
+        }
     }
     void StopDirect(RE::FormID id) {
         std::lock_guard lk(g_lock);

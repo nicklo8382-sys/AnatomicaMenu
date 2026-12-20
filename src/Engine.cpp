@@ -499,6 +499,7 @@ namespace {
         float fitMax = 0.0f, fitR = 0.0f, fitPpa = 0.0f; double fitLogAt = -100.0; RE::FormID fitLogged = 0;   // 2.7.4: for the log
         double bulgeSentAt = -100.0;             // 2.7.4b: when the belly bulge last went on the body
         float fitOpen = 0.0f;                    // 2.7.4b: how far the bones open him beyond what he already is (eased, follows the lip)
+        float fit4[4]{};                         // 2.7.4d: the same per side (right, up, left, down) - his hole takes the shaft's shape
         RE::FormID beastLogged = 0; double beastLogAt = -100.0; float beastMax = 0.0f, beastR = 0.0f; bool beastGuess = false;
         double inLast = -100.0;                  // last time a schlong was found in him by the bones
         bool held = false;                       // kept in by the hold this tick
@@ -1027,42 +1028,47 @@ namespace {
                 // own bones both in it) against the shaft where it passes the rim; the bones open him a little further while
                 // the lip is tighter than the shaft, and give back while it is wider. PPA spreads the ring by scaling its
                 // bones, which their positions don't show (the first 2.7.4 build added to it and opened him twice over).
+                // 2.7.4d: side by side - right, up, left and down of his hole, each opened as far as the shaft reaches that way
+                // (only the shaft itself: his balls and the rest of him near the slice are left out), so the hole takes the
+                // shaft's own shape and place instead of one even ring (the even ring was read off the widest slice and went
+                // into a wide oval round a narrower shaft)
                 bool fitting = false;
+                V fitRt{}, fitUp{};
                 if (direct && g_perf.fitGirth && c.ok && bo && !beast) {
-                    float r = Fluid::GirthAt(bo, (c.h + c.a * (0.4f * c.sc)).ni(), c.a.ni());
-                    if (r > 4.5f * c.sc) r = -1.0f;   // a slanted slice reads far too thick
-                    if (r > 0.0f) {
-                        V up = Cross(c.a, c.x); const float lu = Len(up);
-                        if (lu > 1e-4f) {
-                            up = up * (1.0f / lu);
-                            const V rt = Cross(up, c.a);
-                            const Fluid::RimRead rd = Fluid::RimEdge(act, c.h.ni(), c.a.ni(), rt.ni(), up.ni(), {0.4f * c.sc}, 8, 0.5f * c.sc, false);
-                            float sum = 0.0f; int n = 0;
-                            for (int k = 0; k < 8; ++k) if (rd.has[0][k]) { sum += rd.q[0][k]; ++n; }
-                            if (n >= 5) {
-                                const float lip = sum / static_cast<float>(n) / c.sc;            // his lip's radius now (mesh units)
-                                const float target = r / c.sc * 1.02f;   // snug round him (the werewolf "how snug" setting leaves a gaping stretch at its 150% default)
+                    V up = Cross(c.a, c.x); const float lu = Len(up);
+                    if (lu > 1e-4f) {
+                        up = up * (1.0f / lu);
+                        const V rt = Cross(up, c.a);
+                        fitRt = rt; fitUp = up;
+                        const auto sl = Fluid::SlicesAt(bo, c.h.ni(), c.a.ni(), rt.ni(), up.ni(), {0.4f * c.sc}, 4, 3.0f * c.sc);
+                        const Fluid::RimRead rd = Fluid::RimEdge(act, c.h.ni(), c.a.ni(), rt.ni(), up.ni(), {0.4f * c.sc}, 4, 0.5f * c.sc, false);
+                        if (!sl.empty() && sl[0].r > 0.0f && sl[0].r < 4.5f * c.sc) {
+                            float widest = 0.0f, lipMax = 0.0f;
+                            for (int k = 0; k < 4; ++k) {
+                                if (!rd.has[0][k]) continue;
+                                const float lip = rd.q[0][k] / c.sc;                                 // his lip that way now
+                                const float target = std::max(0.0f, sl[0].q[k] / c.sc) * 1.05f;     // the shaft that way, a little room
                                 const float err = std::clamp(target - lip, -1.5f, 1.5f);
-                                // (2 bone units widen the lip ~1:1 here; never more than the whole shaft would need from a shut hole -
-                                // if the bones are not taking the move, it must not wind up to the limit and burst open later)
-                                const float cap = std::max(0.0f, (target - 0.5f) / 2.0f + 0.3f);
-                                s.fitOpen = std::clamp(s.fitOpen + 0.5f * err * std::min(1.0f, dt / 0.3f), 0.0f, std::min(4.0f, cap));
+                                const float cap = std::max(0.0f, (target - 0.25f) / 2.0f + 0.3f);  // (never past what that side needs from shut)
+                                s.fit4[k] = std::clamp(s.fit4[k] + 0.5f * err * std::min(1.0f, dt / 0.3f), 0.0f, std::min(4.0f, cap));
+                                widest = std::max(widest, target); lipMax = std::max(lipMax, lip);
                                 fitting = true;
-                                s.fitMax = std::max(s.fitMax, s.fitOpen); s.fitR = std::max(s.fitR, r / c.sc); s.fitPpa = std::max(s.fitPpa, lip);
+                                s.fitMax = std::max(s.fitMax, s.fit4[k]);
                             }
+                            s.fitR = std::max(s.fitR, widest); s.fitPpa = std::max(s.fitPpa, lipMax);
                         }
                     }
                     if ((bo->GetFormID() != s.fitLogged || now - s.fitLogAt > 20.0) && s.fitMax > 0.0f) {
                         const char* an = act->GetDisplayFullName();
                         const char* bn = bo->GetDisplayFullName();
-                        logger::info("Anatomica fit: {} round {} ({:08X}) - schlong up to {:.1f} units across at the hole, his lip up to {:.1f} "
-                                     "across, the bones opened him up to {:.2f} more", an ? an : "?", bn ? bn : "?", bo->GetFormID(),
-                                     s.fitR * 2.0f, s.fitPpa * 2.0f, s.fitMax);
+                        logger::info("Anatomica fit: {} round {} ({:08X}) - his shaft reaches up to {:.1f} from the hole's centre, his lip up to {:.1f}; "
+                                     "the bones opened a side up to {:.2f} more (now right {:.2f} up {:.2f} left {:.2f} down {:.2f})", an ? an : "?", bn ? bn : "?",
+                                     bo->GetFormID(), s.fitR, s.fitPpa, s.fitMax, s.fit4[0], s.fit4[1], s.fit4[2], s.fit4[3]);
                         s.fitLogged = bo->GetFormID(); s.fitLogAt = now; s.fitMax = 0.0f; s.fitR = 0.0f; s.fitPpa = 0.0f;
                     }
                 }
-                if (!fitting) s.fitOpen = std::max(0.0f, s.fitOpen - dt / 0.5f);   // out of him: give it back
-                else want = s.fitOpen;
+                if (!fitting) for (auto& f : s.fit4) f = std::max(0.0f, f - dt / 0.5f);   // out of him: give it back
+                if (direct) Wink::SetDirectFit(act, fitRt.ni(), fitUp.ni(), s.fit4);
                 if (dw.beastOpen && c.ok && beast) {
                     float r = Fluid::GirthAt(bo, (c.h + c.a * (0.4f * c.sc)).ni(), c.a.ni());
                     bool guess = false;
@@ -1093,7 +1099,8 @@ namespace {
             if (direct) {   // 2.7.4: the opening (after sex, round a beast, round a thick one) and the pout on the rim bones
                 if (s.holeSent != 0.0f) send("Anatomica Gape", 0.0f, s.holeSent);
                 if (s.poutSent != 0.0f) send("Anatomica Pout", 0.0f, s.poutSent);
-                if (g + s.beastHole > 0.002f || std::abs(s.ringPos) > 0.002f || gd > 0.01f || applied > 0.002f)
+                if (g + s.beastHole > 0.002f || std::abs(s.ringPos) > 0.002f || gd > 0.01f || applied > 0.002f ||
+                    s.fit4[0] + s.fit4[1] + s.fit4[2] + s.fit4[3] > 0.002f)
                     Wink::SetDirect(act, g + s.beastHole, s.ringPos, gd);
             } else {
                 send("Anatomica Gape", s.beastHole, s.holeSent);   // 0 unless a beast form is in him (2.4 test builds used it for every man)
@@ -1109,9 +1116,10 @@ namespace {
                     if (s.bulge[i] > 1e-4f) anyOn = true;
                     if (was > 1e-4f) anySent = true;
                 }
-                const double gap = 1.0 / static_cast<double>(std::clamp(g_perf.bulgeRate, 1, 12));
+                const int rate = std::clamp(g_perf.bulgeRate, 1, 12);
+                const double gap = rate >= 12 ? 0.0 : 1.0 / static_cast<double>(rate);   // 12 = every update (no limit)
                 const bool flat = !anyOn && anySent;
-                if (flat || (now - s.bulgeSentAt >= gap - 0.01 && dmax > 0.04f)) {
+                if (flat || (now - s.bulgeSentAt >= gap - 0.01 && dmax > (rate >= 12 ? 0.02f : 0.04f))) {
                     for (int i = 0; i < kNB; ++i) {
                         if (flat) s.bulge[i] = 0.0f;
                         send(BulgeNames()[i].c_str(), s.bulge[i], s.bulgeSent[i]);
@@ -2022,8 +2030,8 @@ namespace Engine {
         // 2.7.4
         ch |= Tr::SliderInt("Belly bulge: body updates a second", &p.bulgeRate, 1, 12, "%d");
         help("The belly bulge is a body shape: every change rebuilds his whole body, the biggest cost in a scene. It goes on "
-             "at most this often, and only when it has visibly changed. 4 = smooth enough for most strokes; 12 = every "
-             "update (as before 2.7.4); lower = less work.");
+             "at most this often. 12 (default) = every update, so it follows his strokes; lower saves work on slower PCs "
+             "but the bulge moves in steps behind the strokes.");
         ch |= Tr::Checkbox("Move the rim with its bones (Direct)", &p.direct);
         help("On (recommended): the gape, the opening round a beast or a thick partner and the rim drawn along with each "
              "stroke are moved with the rim's own bones every frame - smooth, and no body rebuilds. If something else holds "
