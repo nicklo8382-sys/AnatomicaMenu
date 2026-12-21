@@ -566,11 +566,16 @@ namespace {
 
     float Smooth(float x) { x = std::clamp(x, 0.0f, 1.0f); return x * x * (3.0f - 2.0f * x); }
 
-    // 2.7.5 Live body shapes: Anatomica's own body shapes (the belly bulges, the rim drawn out, the canal, the gape) written
-    // straight into the body's vertex buffers by Anatomica itself - no RaceMenu rebuild of the whole body for each change.
-    // RaceMenu keeps every other shape: what it last built is the base, and ours go on top. When RaceMenu rebuilds the body
-    // (another mod's shape, an outfit change) its new buffers are found and ours written again. (Tested 20 Dec 2026: the
-    // whole body in about 0.15 ms; see "Body shapes without RaceMenu - Claude's notes.md".)
+    // 2.7.5 Live body shapes: Anatomica's own body shapes (the belly bulges, the rim drawn out, the canal, the gape, the
+    // puffy ring styles) written straight into the body's vertex buffers by Anatomica itself - no RaceMenu rebuild of the
+    // whole body for each change. RaceMenu keeps every other shape: what it last built is the base, and ours go on top.
+    // When RaceMenu rebuilds the body (another mod's shape, an outfit change) its new buffers are found and ours written
+    // again. (Tested 20 Dec 2026: the whole body in about 0.15 ms; see "Body shapes without RaceMenu - Claude's notes.md".)
+    // 2.7.5b: written in the frame's drawing pass (the menu framework's HUD pass, on the thread that draws, while it owns
+    // the D3D context) - written from the game's task they crashed the graphics driver twice in 30 minutes.
+    // 2.7.5c: by priority - the men chosen (your scene, your followers, everyone) are blended every frame, the rest within
+    // reach at the update rate (12 a second), further away twice a second; anything that goes wrong switches it off for the
+    // session and RaceMenu takes the shapes back (the log says why).
     std::string Lower(std::string x);   // (below)
     namespace Live {
         struct BufDesc { std::uint32_t byteWidth, usage, bindFlags, cpuAccess, misc, stride; };
@@ -581,6 +586,12 @@ namespace {
         void* Context() { auto* r = reinterpret_cast<std::uint8_t*>(RE::BSGraphics::Renderer::GetSingleton()); return r ? *reinterpret_cast<void**>(r + 0x10 + 0x40) : nullptr; }
         bool GetDesc(void* buf, BufDesc& d) { if (!buf) return false; VCall<void>(buf, 10, &d); return true; }   // ID3D11Buffer::GetDesc
         void Upload(void* ctx, void* vb, const void* data) { VCall<void>(ctx, 48, vb, 0u, static_cast<const void*>(nullptr), data, 0u, 0u); }   // UpdateSubresource
+        // (a fault in the driver call is caught, not a crash: the live shapes stop and the log says so)
+        int SafeUpload(void* ctx, void* vb, const void* data) {
+            __try { Upload(ctx, vb, data); return 0; } __except (1) { return 1; }
+        }
+        void AddRef(void* p) { if (p) VCall<unsigned long>(p, 1); }
+        void Release(void* p) { if (p) VCall<unsigned long>(p, 2); }
         float Half2F(std::uint16_t h) {
             const std::uint32_t s = (h & 0x8000u) << 16, e = (h >> 10) & 0x1F, m = h & 0x3FF;
             std::uint32_t f;
@@ -610,11 +621,11 @@ namespace {
             if (!fresh) return it->second;
             auto& out = it->second;
             std::ifstream f("Data\\meshes\\" + rel, std::ios::binary);
-            if (!f) return out;
+            if (!f) { logger::info("Anatomica live shapes: {} - could not be opened (not loose? its body's shapes stay with RaceMenu)", rel); return out; }
             std::vector<char> b((std::istreambuf_iterator<char>(f)), {});
             std::size_t o = 0;
             auto need = [&](std::size_t n) { return o + n <= b.size(); };
-            if (!need(6) || std::memcmp(b.data(), "PIRT", 4) != 0) return out;
+            if (!need(6) || std::memcmp(b.data(), "PIRT", 4) != 0) { logger::info("Anatomica live shapes: {} - not a BodySlide .tri", rel); return out; }
             o = 4;
             auto u16 = [&]() { std::uint16_t v; std::memcpy(&v, &b[o], 2); o += 2; return v; };
             auto str = [&]() { const std::size_t L = static_cast<std::uint8_t>(b[o++]); if (!need(L)) return std::string(); std::string x(&b[o], L); o += L; return x; };
@@ -630,7 +641,7 @@ namespace {
                     float mult; std::memcpy(&mult, &b[o], 4); o += 4;
                     const int nv = u16();
                     if (!need(static_cast<std::size_t>(nv) * 8)) return out;
-                    if (mn.rfind("Anatomica", 0) == 0) {
+                    if (mn.rfind("Anatomica", 0) == 0 && std::isfinite(mult)) {
                         auto& m = out[sh][mn];
                         m.idx.resize(nv); m.d.resize(nv);
                         for (int i = 0; i < nv; ++i) {
@@ -656,32 +667,127 @@ namespace {
         // (not "AnatomicaLoose": looseness is kept with the save by RaceMenu, and changes only now and then)
         bool Takes(std::string_view n, std::string_view key) {
             if (key == "AnatomicaLoose") return false;
+            // 2.7.5b: and the puffy ring styles while he is taken (its "AnatomicaDuring" key only - the lasting swell after sex is
+            // kept with the save by RaceMenu)
+            if (key == "AnatomicaDuring" && (n == "Anatomica Ring" || n == "Anatomica Donut" || n == "Anatomica Rosebud" || n == "Anatomica Lips" || n == "Anatomica Pucker"))
+                return true;
             return n.starts_with("Anatomica Bulge") || n == "Anatomica Pout" || n == "Anatomica Canal" || n == "Anatomica Gape";
         }
-        std::recursive_mutex g_lx;   // (the menu can set a shape from its own thread)
+        std::recursive_mutex g_lx;   // (the menu and the drawing pass reach these from their own threads)
 
+        using Tot = std::vector<std::pair<std::string, float>>;   // shape -> total weight (its keys summed, as RaceMenu does)
         struct Buf {
+            std::shared_ptr<void> hold;   // the vertex buffer, held (AddRef) for as long as we may write it
             RE::NiPointer<RE::BSGeometry> geo; RE::BSGraphics::TriShape* tri = nullptr; void* vb = nullptr;
             std::vector<std::uint8_t> base; std::uint32_t stride = 0, n = 0; bool full = false;
             const ShapeMorphs* m = nullptr; bool written = false;
         };
+        // the base with the shapes on it
+        std::vector<std::uint8_t> Build(const Buf& b, const Tot& tot) {
+            std::vector<std::uint8_t> v = b.base;
+            for (auto& [name, t] : tot) {
+                auto mf = b.m->find(name);
+                if (mf == b.m->end() || !std::isfinite(t)) continue;
+                const auto& m = mf->second;
+                for (std::size_t i = 0; i < m.idx.size(); ++i) {
+                    if (m.idx[i] >= b.n) continue;
+                    auto* p = v.data() + static_cast<std::size_t>(m.idx[i]) * b.stride;
+                    if (b.full) { float f[3]; std::memcpy(f, p, 12); f[0] += m.d[i].x * t; f[1] += m.d[i].y * t; f[2] += m.d[i].z * t; std::memcpy(p, f, 12); }
+                    else { std::uint16_t h[3]; std::memcpy(h, p, 6); for (int k = 0; k < 3; ++k) h[k] = F2Half(Half2F(h[k]) + (&m.d[i].x)[k] * t); std::memcpy(p, h, 6); }
+                }
+            }
+            return v;
+        }
         struct Act {
-            std::unordered_map<std::string, std::unordered_map<std::string, float>> vals;   // shape -> key -> value (summed, as RaceMenu does)
+            std::unordered_map<std::string, std::unordered_map<std::string, float>> vals;   // shape -> key -> value
             std::unordered_set<std::string> cleared;   // shape|key taken off RaceMenu
             std::vector<Buf> bufs;
             bool dirty = true, needRb = false, active = false;
             int ok = -1;               // his body has Anatomica's shapes and buffers Anatomica can write: -1 not looked yet
-            const void* root = nullptr; double scanAt = -100.0;
+            const void* root = nullptr; double scanAt = -100.0, wroteAt = -100.0;
+            int tier = 1;              // 0 blended every frame, 1 the update rate, 2 twice a second
+            Tot from, to; double blendAt = 0.0, blendFor = 0.08; bool blendDone = true;   // (tier 0: blended from - to)
         };
         std::unordered_map<RE::FormID, Act> g_act;
-        long g_writes = 0, g_rescans = 0, g_fallback = 0; double g_us = 0.0, g_logAt = 0.0;
+        long g_writes = 0, g_rescans = 0, g_fallback = 0, g_smoothFrames = 0; double g_logAt = 0.0;
+        // the drawing pass's queue (tiers 1 and 2)
+        std::mutex g_qx;
+        std::unordered_map<void*, std::pair<std::shared_ptr<void>, std::vector<std::uint8_t>>> g_queue;
+        long g_drawn = 0; double g_drawUs = 0.0;
+        std::atomic<double> g_drainAt{0.0};
+        bool g_hud = false;
+        std::atomic<bool> g_failed{false};
+        std::string g_why;   // why it switched itself off (the menu says it too)
 
-        bool On() { return g_perf.live && g_morph != nullptr; }
+        void Fail(const std::string& why) {
+            if (g_failed.exchange(true)) return;
+            g_why = why;
+            logger::warn("Anatomica live shapes: switched off for this session - {}. RaceMenu has the shapes back.", why);
+        }
+        void __stdcall Drain();
+        bool On() {
+            if (!g_perf.live || !g_morph || g_failed) return false;
+            if (!g_hud) {   // (the drawing pass that writes them: no menu framework, no live shapes)
+                if (!SKSEMenuFramework::IsInstalled()) { Fail("SKSE Menu Framework is not installed (its drawing pass writes them)"); return false; }
+                SKSEMenuFramework::AddHudElement(Drain);
+                g_hud = true;
+                g_drainAt = Now();
+                logger::info("Anatomica live shapes: on - written in the menu framework's drawing pass");
+            }
+            return true;
+        }
         bool Has(RE::Actor* a) {
             if (!On() || !a) return false;
             std::lock_guard lk(g_lx);
             auto it = g_act.find(a->GetFormID());
             return it != g_act.end() && it->second.ok == 1;
+        }
+        void Queue(const Buf& b, std::vector<std::uint8_t>&& data) {
+            std::lock_guard q(g_qx);
+            auto& e = g_queue[b.vb];
+            e.first = b.hold;
+            e.second = std::move(data);
+        }
+        Tot Lerp(const Tot& a, const Tot& b, float k) {
+            std::unordered_map<std::string, std::pair<float, float>> m;
+            for (auto& [n, v] : a) m[n].first = v;
+            for (auto& [n, v] : b) m[n].second = v;
+            Tot out;
+            for (auto& [n, ab] : m) { const float v = ab.first + (ab.second - ab.first) * k; if (std::abs(v) > 1e-5f) out.emplace_back(n, v); }
+            return out;
+        }
+        // each frame, in the drawing pass: the queued buffers, and the blended men's
+        void __stdcall Drain() {
+            const double now = Now();
+            g_drainAt = now;
+            if (g_failed) return;
+            void* ctx = Context();
+            if (!ctx) return;
+            const auto t0 = std::chrono::steady_clock::now();
+            int faults = 0;
+            {
+                std::unordered_map<void*, std::pair<std::shared_ptr<void>, std::vector<std::uint8_t>>> q;
+                { std::lock_guard l(g_qx); q.swap(g_queue); }
+                for (auto& [vb, e] : q) { faults += SafeUpload(ctx, vb, e.second.data()); ++g_drawn; }
+            }
+            {   // tier 0: blended between the last two updates, every frame
+                std::unique_lock lk(g_lx, std::try_to_lock);   // (busy with an update: next frame)
+                if (lk.owns_lock())
+                    for (auto& [id, st] : g_act) {
+                        if (st.tier != 0 || st.ok != 1 || st.blendDone || st.bufs.empty()) continue;
+                        const float k = st.blendFor > 1e-4 ? static_cast<float>(std::clamp((now - st.blendAt) / st.blendFor, 0.0, 1.0)) : 1.0f;
+                        const Tot w = Lerp(st.from, st.to, k);
+                        for (auto& b : st.bufs) {
+                            auto v = Build(b, w);
+                            faults += SafeUpload(ctx, b.vb, v.data());
+                            ++g_drawn;
+                        }
+                        ++g_smoothFrames;
+                        if (k >= 1.0f) st.blendDone = true;
+                    }
+            }
+            g_drawUs += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+            if (faults) Fail(std::format("the graphics driver refused a write ({} faults caught in one frame)", faults));
         }
         // his body's shapes with Anatomica's morphs in their BODYTRI, every copy drawn over them (RaceMenu's overlays, PPA's
         // fluid, the sheen - the same vertices), and each distinct vertex buffer they draw from (each skin partition has its own)
@@ -704,6 +810,7 @@ namespace {
                 return RE::BSVisit::BSVisitControl::kContinue;
             });
             std::unordered_set<RE::BSGraphics::TriShape*> seen;
+            int skipped = 0;
             RE::BSVisit::TraverseScenegraphGeometries(root, [&](RE::BSGeometry* geo) {
                 auto* si = geo->GetGeometryRuntimeData().skinInstance.get();
                 auto* sp = si ? si->skinPartition.get() : nullptr;
@@ -717,12 +824,14 @@ namespace {
                     std::uint64_t raw = 0; std::memcpy(&raw, &sp->partitions[pi].vertexDesc, 8);
                     const std::uint32_t stride = static_cast<std::uint32_t>(raw & 0xF) * 4, n = sp->vertexCount;
                     BufDesc d{};
-                    if (stride < 8 || !GetDesc(t->vertexBuffer, d) || d.usage != 0 || d.byteWidth < stride * n) continue;
+                    if (stride < 12 || !GetDesc(t->vertexBuffer, d) || d.usage != 0 || d.byteWidth < stride * n) { ++skipped; continue; }
                     Buf b;
                     for (auto& old : st.bufs)   // the same buffer as before: its base and what was written are kept
                         if (old.tri == t && old.vb == t->vertexBuffer) { b = std::move(old); break; }
                     if (!b.tri) {
                         b.geo = RE::NiPointer<RE::BSGeometry>(geo); b.tri = t; b.vb = t->vertexBuffer;
+                        AddRef(b.vb);
+                        b.hold = std::shared_ptr<void>(b.vb, [](void* p) { Release(p); });
                         b.base.assign(t->rawVertexData, t->rawVertexData + static_cast<std::size_t>(stride) * n);
                         b.stride = stride; b.n = n; b.full = FullPos(raw);
                     }
@@ -731,8 +840,16 @@ namespace {
                 }
                 return RE::BSVisit::BSVisitControl::kContinue;
             });
+            const int was = st.ok;
             st.bufs = std::move(keep);
             st.ok = st.bufs.empty() ? 0 : 1;
+            if (was != st.ok) {
+                const char* nm = actor->GetDisplayFullName();
+                if (st.ok == 1) logger::info("Anatomica live shapes: {} ({:08X}) - {} body buffers found{}", nm ? nm : "?", actor->GetFormID(), st.bufs.size(),
+                                             skipped ? std::format(", {} left alone (not writable)", skipped) : std::string());
+                else logger::info("Anatomica live shapes: {} ({:08X}) - no body with Anatomica's shapes in it ({}){}: RaceMenu keeps his shapes", nm ? nm : "?", actor->GetFormID(),
+                                  bodies.empty() ? "none in its BODYTRI .tri" : "its buffers can't be written", skipped ? std::format(", {} buffers not writable", skipped) : std::string());
+            }
         }
         // still the buffers the game draws? (RaceMenu's rebuild makes new ones)
         bool Valid(const Act& st, RE::Actor* actor) {
@@ -775,12 +892,35 @@ namespace {
                 if (auto k = m->second.find(key); k != m->second.end()) out = k->second;
             return true;
         }
-        // once a tick (main thread): every man whose shapes changed, or whose body RaceMenu rebuilt, written again
+        // which men are blended every frame: your scene (anyone within 2 m of you), and your followers or everyone (the
+        // Performance page), nearest first, at most so many; within reach the update rate, past it twice a second
+        void Tiers(RE::Actor* player) {
+            std::vector<std::pair<float, Act*>> cand;
+            const auto pp = player ? player->GetPosition() : RE::NiPoint3{};
+            const float reach = std::max(g_perf.liveReach, 1.0f) * 70.0f;
+            for (auto& [id, st] : g_act) {
+                auto* a = RE::TESForm::LookupByID<RE::Actor>(id);
+                if (!a || !player) { st.tier = 1; continue; }
+                const float d = a == player ? 0.0f : a->GetPosition().GetDistance(pp);
+                st.tier = d > reach ? 2 : 1;
+                const bool mine = d < 140.0f;   // (you, and anyone in your scene)
+                const bool follower = a->IsPlayerTeammate();
+                if (st.active && st.tier == 1 && (mine || (g_perf.liveScope >= 1 && follower) || g_perf.liveScope >= 2)) cand.emplace_back(d, &st);
+            }
+            std::sort(cand.begin(), cand.end(), [](auto& x, auto& y) { return x.first < y.first; });
+            const std::size_t n = std::min<std::size_t>(cand.size(), static_cast<std::size_t>(std::clamp(g_perf.liveSmoothMax, 0, 6)));
+            for (std::size_t i = 0; i < n; ++i) cand[i].second->tier = 0;
+        }
+        // once a tick (main thread): every man whose shapes changed, or whose body RaceMenu rebuilt
         void Apply(double now) {
+            if (!On()) return;
+            if (g_hud && now - g_drainAt.load() > 3.0) {   // the drawing pass stopped (no frames drawn with our pass for 3 s while the game runs)
+                std::lock_guard q(g_qx);
+                if (!g_queue.empty()) { Fail("the menu framework's drawing pass stopped running (nothing written for 3 s)"); return; }
+            }
             std::lock_guard lk(g_lx);
             if (g_act.empty()) return;
-            void* ctx = Context();
-            if (!ctx) return;
+            Tiers(RE::PlayerCharacter::GetSingleton());
             for (auto it = g_act.begin(); it != g_act.end();) {
                 auto& st = it->second;
                 auto* actor = RE::TESForm::LookupByID<RE::Actor>(it->first);
@@ -792,63 +932,80 @@ namespace {
                 if (st.needRb) { g_morph->UpdateModelWeight(actor, false); st.needRb = false; }
                 if (st.ok == -1) Scan(actor, st, now);
                 if (st.ok != 1) { ++it; continue; }
-                std::vector<std::pair<const std::string*, float>> tot;
+                Tot tot;
                 for (auto& [n, keys] : st.vals) {
                     float t = 0.0f;
                     for (auto& [k, v] : keys) t += v;
-                    if (std::abs(t) > 1e-5f) tot.emplace_back(&n, t);
+                    if (std::abs(t) > 1e-5f && std::isfinite(t)) tot.emplace_back(n, t);
                 }
                 const bool any = !tot.empty();
                 if (!any && !st.active && !st.dirty) { ++it; continue; }   // flat and written flat: nothing to do
-                if (!Valid(st, actor) || now - st.scanAt > 3.0) Scan(actor, st, now);   // (and every 3 s: an outfit or overlay change)
-                bool wrote = false;
-                for (auto& b : st.bufs) {
-                    if (!st.dirty && b.written) continue;
-                    std::vector<std::uint8_t> v = b.base;
-                    for (auto& [np, t] : tot) {
-                        auto mf = b.m->find(*np);
-                        if (mf == b.m->end()) continue;
-                        const auto& m = mf->second;
-                        for (std::size_t i = 0; i < m.idx.size(); ++i) {
-                            if (m.idx[i] >= b.n) continue;
-                            auto* p = v.data() + static_cast<std::size_t>(m.idx[i]) * b.stride;
-                            if (b.full) { float f[3]; std::memcpy(f, p, 12); f[0] += m.d[i].x * t; f[1] += m.d[i].y * t; f[2] += m.d[i].z * t; std::memcpy(p, f, 12); }
-                            else { std::uint16_t h[3]; std::memcpy(h, p, 6); for (int k = 0; k < 3; ++k) h[k] = F2Half(Half2F(h[k]) + (&m.d[i].x)[k] * t); std::memcpy(p, h, 6); }
-                        }
-                    }
-                    const auto t0 = std::chrono::steady_clock::now();
-                    Upload(ctx, b.vb, v.data());
-                    g_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
-                    ++g_writes;
-                    b.written = true;
-                    wrote = true;
+                if (st.tier == 2 && any && now - st.wroteAt < 0.5) { ++it; continue; }   // (far away: twice a second)
+                bool rebuilt = false;
+                if (!Valid(st, actor) || now - st.scanAt > 3.0) {   // (and every 3 s: an outfit or overlay change)
+                    const auto before = st.bufs.size();
+                    Scan(actor, st, now);
+                    rebuilt = true;
+                    if (st.ok != 1) { (void)before; ++it; continue; }
                 }
+                if (st.tier == 0) {   // blended every frame in the drawing pass, from where it is now to the new shapes
+                    if (st.dirty || rebuilt) {
+                        const float k = st.blendFor > 1e-4 ? static_cast<float>(std::clamp((now - st.blendAt) / st.blendFor, 0.0, 1.0)) : 1.0f;
+                        st.from = st.blendDone ? st.to : Lerp(st.from, st.to, k);
+                        st.to = tot;
+                        st.blendAt = now;
+                        st.blendFor = 0.09;   // (a little over the 80 ms between updates - never a stop)
+                        st.blendDone = false;
+                        for (auto& b : st.bufs) b.written = true;
+                        ++g_writes;
+                    }
+                } else {
+                    const bool wasBlending = !st.blendDone;   // (just left the blended men mid-blend: its end state written now)
+                    st.from = st.to = tot; st.blendDone = true;
+                    for (auto& b : st.bufs) {
+                        if (!st.dirty && !rebuilt && !wasBlending && b.written) continue;
+                        Queue(b, Build(b, tot));
+                        ++g_writes;
+                        b.written = true;
+                    }
+                }
+                st.wroteAt = now;
                 st.dirty = false;
                 st.active = any;
-                if (!any && wrote) { st.bufs.clear(); st.bufs.shrink_to_fit(); }   // flat again: his base copies let go
+                if (!any && st.blendDone) { st.bufs.clear(); st.bufs.shrink_to_fit(); }   // flat again: his base copies let go
                 ++it;
             }
             if (g_perf.log && now - g_logAt > 60.0) {
-                if (g_logAt > 0.0 && (g_writes || g_fallback))
-                    logger::info("Anatomica live shapes (last 60 s): {} buffer writes in {:.1f} ms all told, {} looks for the body (rebuilt / changed), {} shapes left to RaceMenu (a body without them), {} men",
-                                 g_writes, g_us / 1000.0, g_rescans, g_fallback, g_act.size());
-                g_logAt = now; g_writes = 0; g_us = 0.0; g_rescans = 0; g_fallback = 0;
+                if (g_logAt > 0.0 && (g_writes || g_fallback || g_drawn)) {
+                    int t0 = 0, t1 = 0, t2 = 0;
+                    for (auto& [id, st] : g_act) (st.tier == 0 ? t0 : st.tier == 1 ? t1 : t2) += st.active ? 1 : 0;
+                    logger::info("Anatomica live shapes (last 60 s): {} updates asked, {} buffer writes in the drawing pass ({:.1f} ms all told, {} blended frames), "
+                                 "{} looks for the body (rebuilt / changed), {} shapes left to RaceMenu | men showing shapes: {} blended every frame, {} at the update rate, {} far away",
+                                 g_writes, g_drawn, g_drawUs / 1000.0, g_smoothFrames, g_rescans, g_fallback, t0, t1, t2);
+                }
+                g_logAt = now; g_writes = 0; g_drawn = 0; g_drawUs = 0.0; g_rescans = 0; g_fallback = 0; g_smoothFrames = 0;
             }
         }
-        // the option turned off: RaceMenu gets the shapes back, and our writes are undone
+        // the option turned off (or it switched itself off): RaceMenu gets the shapes back, and our writes are undone
         void Off() {
             std::lock_guard lk(g_lx);
-            void* ctx = Context();
             for (auto& [id, st] : g_act) {
                 auto* a = RE::TESForm::LookupByID<RE::Actor>(id);
                 if (!a || !g_morph) continue;
                 bool any = false;
                 for (auto& [n, keys] : st.vals)
                     for (auto& [k, v] : keys) if (std::abs(v) > 1e-5f) { g_morph->SetMorph(a, n.c_str(), k.c_str(), v); any = true; }
-                if (ctx && Valid(st, a)) for (auto& b : st.bufs) if (b.written) Upload(ctx, b.vb, b.base.data());
+                if (!g_failed && Valid(st, a)) for (auto& b : st.bufs) if (b.written) Queue(b, std::vector<std::uint8_t>(b.base));
                 if (any) g_morph->UpdateModelWeight(a, false);
             }
             g_act.clear();
+        }
+        // a failure seen this tick: put everything back once
+        void AfterFail() {
+            static bool done = false;
+            if (!g_failed || done) return;
+            done = true;
+            Off();
         }
         void Reset() { std::lock_guard lk(g_lx); g_act.clear(); }   // a save loaded: new bodies, all sent again
     }
@@ -1052,10 +1209,11 @@ namespace {
                     if (!s.ringSwellCleared) { SetMorph(act, "Anatomica Swell", "AnatomicaDuring", 0.0f); s.ringSwellCleared = true; }   // 2.4 test builds used Swell
                     static const char* kRingSl[5] = {"Anatomica Ring", "Anatomica Donut", "Anatomica Rosebud", "Anatomica Lips", "Anatomica Pucker"};
                     ++g_chg[4];
+                    bool rb = false;
                     for (int i = 0; i < 5; ++i)   // 2.5n: the chosen ring shape (its own strength); the others off
                         if (i == style || i == s.donutStyleSent || s.donutStyleSent < 0)
-                            SetMorph(act, kRingSl[i], "AnatomicaDuring", i == style ? s.donut * During::DonutStyleStrength(i) : 0.0f);
-                    update = true;
+                            rb |= !SetMorph(act, kRingSl[i], "AnatomicaDuring", i == style ? s.donut * During::DonutStyleStrength(i) : 0.0f);
+                    if (rb) update = true;   // (2.7.5: live ring shapes need no rebuild)
                 }
                 s.donutSent = s.donut;
                 s.donutStyleSent = style;
@@ -2100,6 +2258,7 @@ namespace {
             SoftButt::Tick(player, men);   // Jiggle page: the SMP soft butt on the men chosen (off by default)
         }
         Live::Apply(now);   // 2.7.5: the live shapes onto the bodies
+        Live::AfterFail();   // 2.7.5c: (switched itself off: RaceMenu takes the shapes back)
         // 2.7.2: the body rebuilds asked this tick - the man being taken (and you) now, the rest a few per tick
         {
             std::vector<std::pair<float, RE::Actor*>> later;
@@ -2342,10 +2501,12 @@ namespace Engine {
             ImGuiMCP::Unindent();
         }
         // 2.7.4
-        ch |= Tr::SliderInt("Belly bulge: body updates a second", &p.bulgeRate, 1, 12, "%d");
-        help("The belly bulge is a body shape: every change rebuilds his whole body, the biggest cost in a scene. It goes on "
-             "at most this often. 12 (default) = every update, so it follows his strokes; lower saves work on slower PCs "
-             "but the bulge moves in steps behind the strokes.");
+        if (!p.live) {   // (2.7.5: with live shapes the bulge costs nothing - always every update)
+            ch |= Tr::SliderInt("Belly bulge: body updates a second", &p.bulgeRate, 1, 12, "%d");
+            help("The belly bulge is a body shape: every change rebuilds his whole body, the biggest cost in a scene. It goes on "
+                 "at most this often. 12 (default) = every update, so it follows his strokes; lower saves work on slower PCs "
+                 "but the bulge moves in steps behind the strokes.");
+        }
         ch |= Tr::Checkbox("Move the rim with its bones (Direct)", &p.direct);
         help("On (recommended): the gape, the opening round a beast or a thick partner and the rim drawn along with each "
              "stroke are moved with the rim's own bones every frame - smooth, and no body rebuilds. If something else holds "
@@ -2362,11 +2523,31 @@ namespace Engine {
         {   // 2.7.5
             const bool was = p.live;
             ch |= Tr::Checkbox("Live body shapes: Anatomica writes its shapes itself (no RaceMenu rebuilds)", &p.live);
-            help("On (testing): the belly bulges, the rim drawn out with each stroke, the canal and the gape are written straight "
-                 "into the body by Anatomica - smooth (every update) and without RaceMenu rebuilding his whole body each time. "
-                 "RaceMenu keeps every other shape. The rim is drawn out as its own shape again (no heart shape).\n"
-                 "A body without Anatomica's shapes in it is left to RaceMenu as before. Off: RaceMenu, as before 2.7.5.");
+            help("On (recommended): the belly bulges, the rim drawn out with each stroke, the canal, the gape and the puffy ring are "
+                 "written straight into the body by Anatomica - smooth, and without RaceMenu rebuilding his whole body each time. "
+                 "RaceMenu keeps every other shape. A body without Anatomica's shapes in it is left to RaceMenu.\n"
+                 "If anything goes wrong it switches itself off for the session and says why here and in the log.\n"
+                 "Off (Classic): RaceMenu does every shape, as before 2.7.5 - for a setup where live shapes misbehave.");
             if (was && !p.live) SKSE::GetTaskInterface()->AddTask([] { Live::Off(); });
+            if (Live::g_failed) Tr::TextColored(ImGuiMCP::ImVec4{1.0f, 0.6f, 0.3f, 1.0f}, "%s", ("Switched itself off this session: " + Live::g_why + ". RaceMenu has the shapes.").c_str());
+            if (p.live) {
+                ImGuiMCP::Indent();
+                static const char* kScope[3] = {"Your scene only", "Your scene and your followers", "Everyone"};
+                int sc = std::clamp(p.liveScope, 0, 2);
+                if (Tr::Combo("Smooth every frame for", &sc, kScope, 3)) { p.liveScope = sc; ch = true; }
+                help("Who gets the smoothest shapes: blended every frame between updates, so the bulge and the rim move exactly with "
+                     "each stroke. Everyone else showing shapes gets them at the update rate (12 a second - as smooth as before).");
+                ch |= Tr::SliderInt("Smooth for at most", &p.liveSmoothMax, 0, 6, p.liveSmoothMax == 1 ? "%d man" : "%d men");
+                help("How many men at once, nearest you first (each costs about 0.1-0.3 ms a frame while his shapes move). 0 = nobody: "
+                     "everyone at the update rate.");
+                {
+                    float m = p.liveReach;
+                    if (Tr::SliderFloat("Full rate within", &m, 5.0f, 60.0f, "%.0f m")) { p.liveReach = m; ch = true; }
+                }
+                help("Men showing shapes further from you than this get them twice a second (a scene across the room still shows, "
+                     "for very little).");
+                ImGuiMCP::Unindent();
+            }
         }
         ch |= Tr::Checkbox("Timing line in the log once a minute", &p.log);
         help("AnatomicaMenu.log: how long Anatomica's update takes, how many men got fast / slow / no updates, body "

@@ -52,6 +52,9 @@ namespace Engine {
         int bulgeRate = 12;         // 2.7.4b: belly bulge body updates a second at most (12 = every update, as before - the default: it follows his strokes)
         bool fitGirth = false;      // 2.7.4 (Direct, experimental, off): the bones open the hole further round a thick partner - PPA does it better with a higher "widest he can open"
         bool live = true;           // 2.7.5 (testing): Anatomica's own body shapes written straight into the body (no RaceMenu rebuilds)
+        int liveScope = 1;          // 2.7.5c: blended every frame for: 0 your scene, 1 + your followers, 2 everyone
+        int liveSmoothMax = 2;      // 2.7.5c: ... at most this many men
+        float liveReach = 25.0f;    // 2.7.5c: full update rate within this (metres), twice a second past it
     };
     PerfSettings& Perf();
     bool PerfSection();                           // its menu section (true = changed)

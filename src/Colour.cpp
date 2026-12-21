@@ -866,6 +866,9 @@ namespace {
                 p.direct = ini.GetBoolValue("Performance", "DirectRim", p.direct);      // 2.7.4
                 p.fitGirth = ini.GetBoolValue("Performance", "FitGirth", p.fitGirth);   // 2.7.4
                 p.live = ini.GetBoolValue("Performance", "LiveShapes", p.live);         // 2.7.5
+                p.liveScope = std::clamp(static_cast<int>(ini.GetLongValue("Performance", "LiveSmoothFor", p.liveScope)), 0, 2);
+                p.liveSmoothMax = std::clamp(static_cast<int>(ini.GetLongValue("Performance", "LiveSmoothMax", p.liveSmoothMax)), 0, 6);
+                p.liveReach = std::clamp(GetF(ini, "Performance", "LiveReach", p.liveReach), 5.0f, 60.0f);
                 p.bulgeRate = std::clamp(static_cast<int>(ini.GetLongValue("Performance", "BulgeRate", p.bulgeRate)), 1, 12);
             }
             g.loadDelay = GetF(ini, "Colour", "LoadDelay", g.loadDelay);
@@ -1024,6 +1027,9 @@ namespace {
             ini.SetBoolValue("Performance", "DirectRim", p.direct);
             ini.SetBoolValue("Performance", "FitGirth", p.fitGirth);
             ini.SetBoolValue("Performance", "LiveShapes", p.live);
+            ini.SetLongValue("Performance", "LiveSmoothFor", p.liveScope);
+            ini.SetLongValue("Performance", "LiveSmoothMax", p.liveSmoothMax);
+            ini.SetDoubleValue("Performance", "LiveReach", p.liveReach);
             ini.SetLongValue("Performance", "BulgeRate", p.bulgeRate);
         }
         ini.SetDoubleValue("Colour", "LoadDelay", g.loadDelay);
