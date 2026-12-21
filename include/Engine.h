@@ -55,6 +55,8 @@ namespace Engine {
         int liveScope = 1;          // 2.7.5c: blended every frame for: 0 your scene, 1 + your followers, 2 everyone
         int liveSmoothMax = 2;      // 2.7.5c: ... at most this many men
         float liveReach = 25.0f;    // 2.7.5c: full update rate within this (metres), twice a second past it
+        bool liveNormals = true;    // 2.7.6: the lighting turned with the stretched surface (a round belly lit as round)
+        float liveJiggle = 0.3f;    // 2.7.6: soft settle - the smoothest men's shapes on a spring (0 = none, 1 = most wobble)
     };
     PerfSettings& Perf();
     bool PerfSection();                           // its menu section (true = changed)

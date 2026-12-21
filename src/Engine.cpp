@@ -22,6 +22,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
+#include <thread>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -585,10 +587,15 @@ namespace {
         }
         void* Context() { auto* r = reinterpret_cast<std::uint8_t*>(RE::BSGraphics::Renderer::GetSingleton()); return r ? *reinterpret_cast<void**>(r + 0x10 + 0x40) : nullptr; }
         bool GetDesc(void* buf, BufDesc& d) { if (!buf) return false; VCall<void>(buf, 10, &d); return true; }   // ID3D11Buffer::GetDesc
-        void Upload(void* ctx, void* vb, const void* data) { VCall<void>(ctx, 48, vb, 0u, static_cast<const void*>(nullptr), data, 0u, 0u); }   // UpdateSubresource
+        struct Box { std::uint32_t left, top, front, right, bottom, back; };   // D3D11_BOX (a buffer: bytes left to right)
+        // UpdateSubresource - 2.7.6: only the bytes that changed (from off, size bytes)
+        void Upload(void* ctx, void* vb, const void* data, std::uint32_t off, std::uint32_t size) {
+            const Box bx{ off, 0u, 0u, off + size, 1u, 1u };
+            VCall<void>(ctx, 48, vb, 0u, static_cast<const void*>(&bx), data, 0u, 0u);
+        }
         // (a fault in the driver call is caught, not a crash: the live shapes stop and the log says so)
-        int SafeUpload(void* ctx, void* vb, const void* data) {
-            __try { Upload(ctx, vb, data); return 0; } __except (1) { return 1; }
+        int SafeUpload(void* ctx, void* vb, const void* data, std::uint32_t off, std::uint32_t size) {
+            __try { Upload(ctx, vb, data, off, size); return 0; } __except (1) { return 1; }
         }
         void AddRef(void* p) { if (p) VCall<unsigned long>(p, 1); }
         void Release(void* p) { if (p) VCall<unsigned long>(p, 2); }
@@ -676,26 +683,124 @@ namespace {
         std::recursive_mutex g_lx;   // (the menu and the drawing pass reach these from their own threads)
 
         using Tot = std::vector<std::pair<std::string, float>>;   // shape -> total weight (its keys summed, as RaceMenu does)
+        // 2.7.6: what one buffer's shapes touch - the vertices they move and their neighbours (the range written), and the
+        // triangles round them (their lighting is turned with the surface, so a stretched belly is lit as a round one)
+        struct Topo {
+            std::uint32_t lo = 0, hi = 0;                       // the vertices written: [lo, hi)
+            std::vector<std::uint32_t> vn;                      // the vertices whose lighting is turned
+            std::vector<std::array<std::uint32_t, 3>> tris;     // the triangles with a moved vertex
+            std::vector<std::int32_t> slot;                     // vertex (from lo) -> its place in vn, -1 none
+            std::vector<RE::NiPoint3> s0;                       // each vn's surface direction on the base (face directions summed)
+        };
         struct Buf {
             std::shared_ptr<void> hold;   // the vertex buffer, held (AddRef) for as long as we may write it
             RE::NiPointer<RE::BSGeometry> geo; RE::BSGraphics::TriShape* tri = nullptr; void* vb = nullptr;
             std::vector<std::uint8_t> base; std::uint32_t stride = 0, n = 0; bool full = false;
             const ShapeMorphs* m = nullptr; bool written = false;
+            const ShapeMorphs* topoFor = nullptr; Topo t;                 // 2.7.6
+            std::uint32_t nOff = 0, tOff = 0; bool hasN = false, hasT = false;   // the normal / tangent bytes (lighting)
         };
-        // the base with the shapes on it
+        RE::NiPoint3 PosAt(const std::uint8_t* p, bool full) {
+            if (full) { float f[3]; std::memcpy(f, p, 12); return { f[0], f[1], f[2] }; }
+            std::uint16_t h[3]; std::memcpy(h, p, 6); return { Half2F(h[0]), Half2F(h[1]), Half2F(h[2]) };
+        }
+        RE::NiPoint3 Cross(const RE::NiPoint3& a, const RE::NiPoint3& b) { return { a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x }; }
+        float Dot3(const RE::NiPoint3& a, const RE::NiPoint3& b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+        // the moved vertices, their triangles (from what the game draws: each part's index data), the range to write
+        void MakeTopo(Buf& b, RE::NiSkinPartition* sp) {
+            b.topoFor = b.m;
+            b.t = Topo{};
+            if (!b.m || b.n == 0) return;
+            std::vector<char> mv(b.n, 0);
+            std::uint32_t lo = b.n, hi = 0;
+            for (auto& [nm, m] : *b.m)
+                for (auto i : m.idx) if (i < b.n) { mv[i] = 1; lo = std::min<std::uint32_t>(lo, i); hi = std::max<std::uint32_t>(hi, i + 1u); }
+            if (hi <= lo) return;
+            auto& T = b.t;
+            bool idxOk = sp != nullptr;
+            for (std::uint32_t pi = 0; idxOk && pi < sp->numPartitions; ++pi) {
+                auto* ts = sp->partitions[pi].buffData;
+                const std::uint32_t nt = sp->partitions[pi].triangles;
+                if (!ts || !ts->rawIndexData || nt == 0) continue;
+                const std::uint16_t* ix = ts->rawIndexData;
+                for (std::uint32_t k = 0; k < nt; ++k) {
+                    const std::uint32_t a = ix[k * 3], c = ix[k * 3 + 1], d = ix[k * 3 + 2];
+                    if (a >= b.n || c >= b.n || d >= b.n) { idxOk = false; break; }   // (not the whole body's numbering: no lighting)
+                    if (mv[a] || mv[c] || mv[d]) T.tris.push_back({ a, c, d });
+                }
+            }
+            if (!idxOk) T.tris.clear();
+            for (auto& tr : T.tris) for (auto v : tr) { lo = std::min(lo, v); hi = std::max(hi, v + 1u); }
+            T.lo = lo; T.hi = hi;
+            if (T.tris.empty() || !b.hasN) return;
+            T.slot.assign(hi - lo, -1);
+            for (auto& tr : T.tris) for (auto v : tr) if (T.slot[v - lo] < 0) { T.slot[v - lo] = static_cast<std::int32_t>(T.vn.size()); T.vn.push_back(v); }
+            T.s0.assign(T.vn.size(), RE::NiPoint3{});
+            for (auto& tr : T.tris) {
+                const auto p0 = PosAt(b.base.data() + static_cast<std::size_t>(tr[0]) * b.stride, b.full), p1 = PosAt(b.base.data() + static_cast<std::size_t>(tr[1]) * b.stride, b.full),
+                           p2 = PosAt(b.base.data() + static_cast<std::size_t>(tr[2]) * b.stride, b.full);
+                const auto f = Cross(p1 - p0, p2 - p0);
+                for (auto v : tr) T.s0[T.slot[v - lo]] += f;
+            }
+        }
+        float UnB(std::uint8_t v) { return v / 127.5f - 1.0f; }
+        std::uint8_t ToB(float f) { return static_cast<std::uint8_t>(std::clamp(std::lround((f + 1.0f) * 127.5f), 0L, 255L)); }
+        // the lighting turned with the surface: each vertex's normal, tangent and bitangent turned by how far its surface turned
+        void Relight(const Buf& b, std::vector<std::uint8_t>& v) {
+            const auto& T = b.t;
+            const std::uint32_t lo = T.lo, hi = T.hi;
+            auto posOf = [&](std::uint32_t i) {
+                const std::uint8_t* p = (i >= lo && i < hi) ? v.data() + static_cast<std::size_t>(i - lo) * b.stride : b.base.data() + static_cast<std::size_t>(i) * b.stride;
+                return PosAt(p, b.full);
+            };
+            std::vector<RE::NiPoint3> s1(T.vn.size(), RE::NiPoint3{});
+            for (auto& tr : T.tris) {
+                const auto p0 = posOf(tr[0]), p1 = posOf(tr[1]), p2 = posOf(tr[2]);
+                const auto f = Cross(p1 - p0, p2 - p0);
+                for (auto x : tr) s1[T.slot[x - lo]] += f;
+            }
+            for (std::size_t k = 0; k < T.vn.size(); ++k) {
+                const float l0 = T.s0[k].Length(), l1 = s1[k].Length();
+                if (l0 < 1e-8f || l1 < 1e-8f) continue;
+                const RE::NiPoint3 a = T.s0[k] / l0, c = s1[k] / l1;
+                RE::NiPoint3 ax = Cross(a, c);
+                const float sn = ax.Length(), cs = Dot3(a, c);
+                if (sn < 1e-4f || !std::isfinite(sn)) continue;   // (hardly turned)
+                ax = ax / sn;
+                auto rot = [&](const RE::NiPoint3& x) { return x * cs + Cross(ax, x) * sn + ax * (Dot3(ax, x) * (1.0f - cs)); };
+                std::uint8_t* p = v.data() + static_cast<std::size_t>(T.vn[k] - lo) * b.stride;
+                std::uint8_t* pn = p + b.nOff;
+                const RE::NiPoint3 nn = rot({ UnB(pn[0]), UnB(pn[1]), UnB(pn[2]) });
+                pn[0] = ToB(nn.x); pn[1] = ToB(nn.y); pn[2] = ToB(nn.z);
+                if (b.hasT) {
+                    std::uint8_t* pt = p + b.tOff;
+                    const RE::NiPoint3 tt = rot({ UnB(pt[0]), UnB(pt[1]), UnB(pt[2]) });
+                    pt[0] = ToB(tt.x); pt[1] = ToB(tt.y); pt[2] = ToB(tt.z);
+                    float bx;   // the bitangent: x in the position's 4th value, y in the normal's, z in the tangent's
+                    if (b.full) std::memcpy(&bx, p + 12, 4); else { std::uint16_t h; std::memcpy(&h, p + 6, 2); bx = Half2F(h); }
+                    const RE::NiPoint3 bb = rot({ bx, UnB(pn[3]), UnB(pt[3]) });
+                    if (b.full) std::memcpy(p + 12, &bb.x, 4); else { const std::uint16_t h = F2Half(bb.x); std::memcpy(p + 6, &h, 2); }
+                    pn[3] = ToB(bb.y); pt[3] = ToB(bb.z);
+                }
+            }
+        }
+        // the base with the shapes on it - 2.7.6: only the range the shapes touch ([t.lo, t.hi)), its lighting turned too
         std::vector<std::uint8_t> Build(const Buf& b, const Tot& tot) {
-            std::vector<std::uint8_t> v = b.base;
+            const auto& T = b.t;
+            if (T.hi <= T.lo || static_cast<std::size_t>(T.hi) * b.stride > b.base.size()) return {};
+            std::vector<std::uint8_t> v(b.base.begin() + static_cast<std::ptrdiff_t>(T.lo) * b.stride, b.base.begin() + static_cast<std::ptrdiff_t>(T.hi) * b.stride);
             for (auto& [name, t] : tot) {
                 auto mf = b.m->find(name);
                 if (mf == b.m->end() || !std::isfinite(t)) continue;
                 const auto& m = mf->second;
                 for (std::size_t i = 0; i < m.idx.size(); ++i) {
-                    if (m.idx[i] >= b.n) continue;
-                    auto* p = v.data() + static_cast<std::size_t>(m.idx[i]) * b.stride;
+                    if (m.idx[i] < T.lo || m.idx[i] >= T.hi) continue;
+                    auto* p = v.data() + static_cast<std::size_t>(m.idx[i] - T.lo) * b.stride;
                     if (b.full) { float f[3]; std::memcpy(f, p, 12); f[0] += m.d[i].x * t; f[1] += m.d[i].y * t; f[2] += m.d[i].z * t; std::memcpy(p, f, 12); }
                     else { std::uint16_t h[3]; std::memcpy(h, p, 6); for (int k = 0; k < 3; ++k) h[k] = F2Half(Half2F(h[k]) + (&m.d[i].x)[k] * t); std::memcpy(p, h, 6); }
                 }
             }
+            if (g_perf.liveNormals && b.hasN && !T.vn.empty()) Relight(b, v);
             return v;
         }
         struct Act {
@@ -707,13 +812,19 @@ namespace {
             const void* root = nullptr; double scanAt = -100.0, wroteAt = -100.0;
             int tier = 1;              // 0 blended every frame, 1 the update rate, 2 twice a second
             Tot from, to; double blendAt = 0.0, blendFor = 0.08; bool blendDone = true;   // (tier 0: blended from - to)
+            std::unordered_map<std::string, std::pair<float, float>> spr;   // 2.7.6 (tier 0, soft settle): each shape's place and speed
+            double simAt = 0.0, flatAt = 0.0;                               // (the last step; the last time a shape showed)
         };
         std::unordered_map<RE::FormID, Act> g_act;
         long g_writes = 0, g_rescans = 0, g_fallback = 0, g_smoothFrames = 0; double g_logAt = 0.0;
         // the drawing pass's queue (tiers 1 and 2)
         std::mutex g_qx;
-        std::unordered_map<void*, std::pair<std::shared_ptr<void>, std::vector<std::uint8_t>>> g_queue;
-        long g_drawn = 0; double g_drawUs = 0.0;
+        struct QE { std::shared_ptr<void> hold; std::vector<std::uint8_t> data; std::uint32_t off = 0; };
+        std::unordered_map<void*, QE> g_queue;
+        // 2.7.6: tier 0 built off the drawing thread - a worker woken by each frame's drawing pass builds the next frame
+        std::mutex g_wm; std::condition_variable g_wcv; bool g_wake = false; std::atomic<bool> g_quit{false}; bool g_worker = false;
+        void Worker();
+        long g_drawn = 0; double g_drawUs = 0.0; double g_bytes = 0.0;
         std::atomic<double> g_drainAt{0.0};
         bool g_hud = false;
         std::atomic<bool> g_failed{false};
@@ -731,6 +842,11 @@ namespace {
                 if (!SKSEMenuFramework::IsInstalled()) { Fail("SKSE Menu Framework is not installed (its drawing pass writes them)"); return false; }
                 SKSEMenuFramework::AddHudElement(Drain);
                 g_hud = true;
+                if (!g_worker) {
+                    g_worker = true;
+                    std::atexit([] { g_quit = true; { std::lock_guard l(g_wm); g_wake = true; } g_wcv.notify_all(); });
+                    std::thread(Worker).detach();
+                }
                 g_drainAt = Now();
                 logger::info("Anatomica live shapes: on - written in the menu framework's drawing pass");
             }
@@ -742,12 +858,24 @@ namespace {
             auto it = g_act.find(a->GetFormID());
             return it != g_act.end() && it->second.ok == 1;
         }
-        void Queue(const Buf& b, std::vector<std::uint8_t>&& data) {
+        void Queue(const Buf& b, std::vector<std::uint8_t>&& data, std::uint32_t off) {
+            if (data.empty()) return;
             std::lock_guard q(g_qx);
             auto& e = g_queue[b.vb];
-            e.first = b.hold;
-            e.second = std::move(data);
+            if (!e.data.empty() && (e.off != off || e.data.size() != data.size())) {   // (a different range waiting: the two joined)
+                const std::uint32_t lo = std::min(e.off, off), hi = std::max<std::uint32_t>(e.off + static_cast<std::uint32_t>(e.data.size()), off + static_cast<std::uint32_t>(data.size()));
+                if (lo + (hi - lo) <= b.base.size()) {
+                    std::vector<std::uint8_t> j(b.base.begin() + lo, b.base.begin() + hi);
+                    std::memcpy(j.data() + (e.off - lo), e.data.data(), e.data.size());
+                    std::memcpy(j.data() + (off - lo), data.data(), data.size());
+                    e.data = std::move(j); e.off = lo; e.hold = b.hold; return;
+                }
+            }
+            e.hold = b.hold;
+            e.data = std::move(data);
+            e.off = off;
         }
+        void QueueBuilt(const Buf& b, const Tot& w) { Queue(b, Build(b, w), b.t.lo * b.stride); }
         Tot Lerp(const Tot& a, const Tot& b, float k) {
             std::unordered_map<std::string, std::pair<float, float>> m;
             for (auto& [n, v] : a) m[n].first = v;
@@ -756,7 +884,62 @@ namespace {
             for (auto& [n, ab] : m) { const float v = ab.first + (ab.second - ab.first) * k; if (std::abs(v) > 1e-5f) out.emplace_back(n, v); }
             return out;
         }
-        // each frame, in the drawing pass: the queued buffers, and the blended men's
+        // tier 0's shapes now: blended from the last update to this one, or (soft settle) each shape on a spring towards it
+        Tot Step(Act& st, double now, bool& done) {
+            const float jig = std::clamp(g_perf.liveJiggle, 0.0f, 1.0f);
+            const double dt = std::clamp(now - st.simAt, 0.0, 0.1);
+            st.simAt = now;
+            if (jig <= 1e-3f) {
+                st.spr.clear();
+                const float k = st.blendFor > 1e-4 ? static_cast<float>(std::clamp((now - st.blendAt) / st.blendFor, 0.0, 1.0)) : 1.0f;
+                done = k >= 1.0f;
+                return Lerp(st.from, st.to, k);
+            }
+            if (st.spr.empty()) for (auto& [n, v] : st.from) st.spr[n] = { v, 0.0f };   // (starts where it shows)
+            std::unordered_map<std::string, float> tg;
+            for (auto& [n, v] : st.to) { tg[n] = v; st.spr.try_emplace(n, 0.0f, 0.0f); }
+            const float w = 2.0f * 3.14159265f * 3.5f;          // 3.5 swings a second
+            const float z = 1.0f - 0.8f * jig;                  // damping: 1 none past the target .. 0.2 a few wobbles
+            const int steps = std::max(1, static_cast<int>(std::ceil(dt * 240.0)));
+            const float h = static_cast<float>(dt) / steps;
+            done = true;
+            Tot out;
+            for (auto it = st.spr.begin(); it != st.spr.end();) {
+                auto& [x, vel] = it->second;
+                const float t = tg.contains(it->first) ? tg[it->first] : 0.0f;
+                for (int i = 0; i < steps; ++i) { vel += (w * w * (t - x) - 2.0f * z * w * vel) * h; x += vel * h; }
+                if (!std::isfinite(x) || !std::isfinite(vel)) { x = t; vel = 0.0f; }
+                const bool still = std::abs(t - x) < 1e-3f && std::abs(vel) < 1e-2f;
+                if (still) { x = t; vel = 0.0f; } else done = false;
+                if (std::abs(x) > 1e-5f) out.emplace_back(it->first, x);
+                if (still && std::abs(t) < 1e-5f) it = st.spr.erase(it); else ++it;
+            }
+            return out;
+        }
+        // 2.7.6: the worker - each frame (woken by the drawing pass) the blended men's next shapes built, for the next pass to upload
+        void Worker() {
+            for (;;) {
+                {
+                    std::unique_lock l(g_wm);
+                    g_wcv.wait_for(l, std::chrono::milliseconds(50), [] { return g_wake; });
+                    g_wake = false;
+                }
+                if (g_quit) return;
+                if (g_failed || !g_perf.live) continue;
+                std::lock_guard lk(g_lx);
+                if (g_quit) return;
+                const double now = Now();
+                for (auto& [id, st] : g_act) {
+                    if (st.tier != 0 || st.ok != 1 || st.blendDone || st.bufs.empty()) continue;
+                    bool done = false;
+                    const Tot w = Step(st, now, done);
+                    for (auto& b : st.bufs) QueueBuilt(b, w);
+                    ++g_smoothFrames;
+                    if (done) st.blendDone = true;
+                }
+            }
+        }
+        // each frame, in the drawing pass: what is waiting uploaded (only the bytes that changed), then the worker woken
         void __stdcall Drain() {
             const double now = Now();
             g_drainAt = now;
@@ -766,27 +949,13 @@ namespace {
             const auto t0 = std::chrono::steady_clock::now();
             int faults = 0;
             {
-                std::unordered_map<void*, std::pair<std::shared_ptr<void>, std::vector<std::uint8_t>>> q;
+                std::unordered_map<void*, QE> q;
                 { std::lock_guard l(g_qx); q.swap(g_queue); }
-                for (auto& [vb, e] : q) { faults += SafeUpload(ctx, vb, e.second.data()); ++g_drawn; }
-            }
-            {   // tier 0: blended between the last two updates, every frame
-                std::unique_lock lk(g_lx, std::try_to_lock);   // (busy with an update: next frame)
-                if (lk.owns_lock())
-                    for (auto& [id, st] : g_act) {
-                        if (st.tier != 0 || st.ok != 1 || st.blendDone || st.bufs.empty()) continue;
-                        const float k = st.blendFor > 1e-4 ? static_cast<float>(std::clamp((now - st.blendAt) / st.blendFor, 0.0, 1.0)) : 1.0f;
-                        const Tot w = Lerp(st.from, st.to, k);
-                        for (auto& b : st.bufs) {
-                            auto v = Build(b, w);
-                            faults += SafeUpload(ctx, b.vb, v.data());
-                            ++g_drawn;
-                        }
-                        ++g_smoothFrames;
-                        if (k >= 1.0f) st.blendDone = true;
-                    }
+                for (auto& [vb, e] : q) { faults += SafeUpload(ctx, vb, e.data.data(), e.off, static_cast<std::uint32_t>(e.data.size())); ++g_drawn; g_bytes += e.data.size(); }
             }
             g_drawUs += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+            { std::lock_guard l(g_wm); g_wake = true; }
+            g_wcv.notify_one();
             if (faults) Fail(std::format("the graphics driver refused a write ({} faults caught in one frame)", faults));
         }
         // his body's shapes with Anatomica's morphs in their BODYTRI, every copy drawn over them (RaceMenu's overlays, PPA's
@@ -834,8 +1003,14 @@ namespace {
                         b.hold = std::shared_ptr<void>(b.vb, [](void* p) { Release(p); });
                         b.base.assign(t->rawVertexData, t->rawVertexData + static_cast<std::size_t>(stride) * n);
                         b.stride = stride; b.n = n; b.full = FullPos(raw);
+                        // 2.7.6: where its lighting is (normal: x y z + the bitangent's y; tangent: x y z + its z)
+                        const std::uint64_t fl = raw >> 44;
+                        b.nOff = static_cast<std::uint32_t>((raw >> 14) & 0x3C); b.tOff = static_cast<std::uint32_t>((raw >> 18) & 0x3C);
+                        b.hasN = (fl & 0x8) && b.nOff >= (b.full ? 16u : 8u) && b.nOff + 4 <= stride;
+                        b.hasT = b.hasN && (fl & 0x10) && b.tOff >= (b.full ? 16u : 8u) && b.tOff + 4 <= stride;
                     }
                     b.m = m;
+                    if (b.topoFor != m) MakeTopo(b, sp);
                     keep.push_back(std::move(b));
                 }
                 return RE::BSVisit::BSVisitControl::kContinue;
@@ -852,15 +1027,17 @@ namespace {
             }
         }
         // still the buffers the game draws? (RaceMenu's rebuild makes new ones)
+        long g_whyRoot = 0, g_whyPart = 0, g_whyVb = 0, g_whyAge = 0;   // 2.7.5d: why the body was looked for again (the minute's log)
         bool Valid(const Act& st, RE::Actor* actor) {
-            if (!actor || actor->Get3D(false) != st.root) return false;
+            if (!actor || actor->Get3D(false) != st.root) { ++g_whyRoot; return false; }
             for (auto& b : st.bufs) {
                 auto* si = b.geo ? b.geo->GetGeometryRuntimeData().skinInstance.get() : nullptr;
                 auto* sp = si ? si->skinPartition.get() : nullptr;
-                bool found = false;
+                bool found = false, vbOk = false;
                 for (std::uint32_t i = 0; sp && i < sp->numPartitions; ++i)
-                    if (sp->partitions[i].buffData == b.tri) { found = b.tri->vertexBuffer == b.vb; break; }
-                if (!found) return false;
+                    if (sp->partitions[i].buffData == b.tri) { found = true; vbOk = b.tri->vertexBuffer == b.vb; break; }
+                if (!found) { ++g_whyPart; return false; }
+                if (!vbOk) { ++g_whyVb; return false; }
             }
             return true;
         }
@@ -942,7 +1119,9 @@ namespace {
                 if (!any && !st.active && !st.dirty) { ++it; continue; }   // flat and written flat: nothing to do
                 if (st.tier == 2 && any && now - st.wroteAt < 0.5) { ++it; continue; }   // (far away: twice a second)
                 bool rebuilt = false;
-                if (!Valid(st, actor) || now - st.scanAt > 3.0) {   // (and every 3 s: an outfit or overlay change)
+                const bool stillOk = Valid(st, actor);
+                if (stillOk && now - st.scanAt > 3.0) ++g_whyAge;
+                if (!stillOk || now - st.scanAt > 3.0 || (any && st.bufs.empty())) {   // (and every 3 s: an outfit or overlay change; 2.7.6: and its buffers let go while flat)
                     const auto before = st.bufs.size();
                     Scan(actor, st, now);
                     rebuilt = true;
@@ -956,15 +1135,16 @@ namespace {
                         st.blendAt = now;
                         st.blendFor = 0.09;   // (a little over the 80 ms between updates - never a stop)
                         st.blendDone = false;
+                        if (rebuilt) { st.spr.clear(); st.from = tot; }   // (new buffers: no swing from before)
                         for (auto& b : st.bufs) b.written = true;
                         ++g_writes;
                     }
                 } else {
                     const bool wasBlending = !st.blendDone;   // (just left the blended men mid-blend: its end state written now)
-                    st.from = st.to = tot; st.blendDone = true;
+                    st.from = st.to = tot; st.blendDone = true; st.spr.clear();
                     for (auto& b : st.bufs) {
                         if (!st.dirty && !rebuilt && !wasBlending && b.written) continue;
-                        Queue(b, Build(b, tot));
+                        QueueBuilt(b, tot);
                         ++g_writes;
                         b.written = true;
                     }
@@ -972,18 +1152,23 @@ namespace {
                 st.wroteAt = now;
                 st.dirty = false;
                 st.active = any;
-                if (!any && st.blendDone) { st.bufs.clear(); st.bufs.shrink_to_fit(); }   // flat again: his base copies let go
+                if (any || !st.blendDone) st.flatAt = now;
+                else if (now - st.flatAt > 10.0) { st.bufs.clear(); st.bufs.shrink_to_fit(); }   // flat for 10 s: his base copies let go (2.7.6: not between strokes)
                 ++it;
             }
             if (g_perf.log && now - g_logAt > 60.0) {
                 if (g_logAt > 0.0 && (g_writes || g_fallback || g_drawn)) {
                     int t0 = 0, t1 = 0, t2 = 0;
                     for (auto& [id, st] : g_act) (st.tier == 0 ? t0 : st.tier == 1 ? t1 : t2) += st.active ? 1 : 0;
-                    logger::info("Anatomica live shapes (last 60 s): {} updates asked, {} buffer writes in the drawing pass ({:.1f} ms all told, {} blended frames), "
+                    logger::info("Anatomica live shapes (last 60 s): {} updates asked, {} buffer writes in the drawing pass ({:.1f} ms all told, {:.1f} MB, {} blended frames), "
                                  "{} looks for the body (rebuilt / changed), {} shapes left to RaceMenu | men showing shapes: {} blended every frame, {} at the update rate, {} far away",
-                                 g_writes, g_drawn, g_drawUs / 1000.0, g_smoothFrames, g_rescans, g_fallback, t0, t1, t2);
+                                 g_writes, g_drawn, g_drawUs / 1000.0, g_bytes / 1048576.0, g_smoothFrames, g_rescans, g_fallback, t0, t1, t2);
+                    if (g_rescans)
+                        logger::info("Anatomica live shapes: the body looked for again because - his 3D replaced {}, a skin part replaced {}, its vertex buffer replaced {}, the 3 s check {}",
+                                     g_whyRoot, g_whyPart, g_whyVb, g_whyAge);
                 }
-                g_logAt = now; g_writes = 0; g_drawn = 0; g_drawUs = 0.0; g_rescans = 0; g_fallback = 0; g_smoothFrames = 0;
+                g_logAt = now; g_writes = 0; g_drawn = 0; g_drawUs = 0.0; g_bytes = 0.0; g_rescans = 0; g_fallback = 0; g_smoothFrames = 0;
+                g_whyRoot = g_whyPart = g_whyVb = g_whyAge = 0;
             }
         }
         // the option turned off (or it switched itself off): RaceMenu gets the shapes back, and our writes are undone
@@ -995,7 +1180,7 @@ namespace {
                 bool any = false;
                 for (auto& [n, keys] : st.vals)
                     for (auto& [k, v] : keys) if (std::abs(v) > 1e-5f) { g_morph->SetMorph(a, n.c_str(), k.c_str(), v); any = true; }
-                if (!g_failed && Valid(st, a)) for (auto& b : st.bufs) if (b.written) Queue(b, std::vector<std::uint8_t>(b.base));
+                if (!g_failed && Valid(st, a)) for (auto& b : st.bufs) if (b.written) Queue(b, std::vector<std::uint8_t>(b.base), 0u);
                 if (any) g_morph->UpdateModelWeight(a, false);
             }
             g_act.clear();
@@ -2546,6 +2731,16 @@ namespace Engine {
                 }
                 help("Men showing shapes further from you than this get them twice a second (a scene across the room still shows, "
                      "for very little).");
+                ch |= Tr::Checkbox("Lighting follows the shapes", &p.liveNormals);
+                help("The light and shine on the belly, the rim and the ring turned with the surface as it stretches, so a bulge is lit "
+                     "as a round shape instead of a flat one pushed out. Costs a little more each write. Off = the shapes move, the "
+                     "lighting stays as the body was built.");
+                {
+                    float j = p.liveJiggle * 100.0f;
+                    if (Tr::SliderFloat("Soft settle", &j, 0.0f, 100.0f, "%.0f%%")) { p.liveJiggle = j / 100.0f; ch = true; }
+                }
+                help("For the men smoothed every frame: the bulge, the rim and the ring overshoot a little and settle back like soft "
+                     "flesh. 0% = none (they follow exactly), 30% a slight give, 100% a few wobbles each stroke.");
                 ImGuiMCP::Unindent();
             }
         }
