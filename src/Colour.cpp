@@ -863,6 +863,7 @@ namespace {
                 p.colourSmart = ini.GetBoolValue("Performance", "ColourOnChange", p.colourSmart);
                 p.colourFull = std::clamp(GetF(ini, "Performance", "ColourAll", p.colourFull), 30.0f, 600.0f);
                 p.log = ini.GetBoolValue("Performance", "TimingLog", p.log);
+                p.profile = ini.GetBoolValue("Performance", "TimingDetail", p.profile);
                 p.direct = ini.GetBoolValue("Performance", "DirectRim", p.direct);      // 2.7.4
                 p.fitGirth = ini.GetBoolValue("Performance", "FitGirth", p.fitGirth);   // 2.7.4
                 p.live = ini.GetBoolValue("Performance", "LiveShapes", p.live);         // 2.7.5
@@ -870,6 +871,8 @@ namespace {
                 p.liveSmoothMax = std::clamp(static_cast<int>(ini.GetLongValue("Performance", "LiveSmoothMax", p.liveSmoothMax)), 0, 6);
                 p.liveReach = std::clamp(GetF(ini, "Performance", "LiveReach", p.liveReach), 5.0f, 60.0f);
                 p.liveNormals = ini.GetBoolValue("Performance", "LiveLighting", p.liveNormals);
+                p.liveSkipTiny = ini.GetBoolValue("Performance", "LiveSkipTiny", p.liveSkipTiny);
+                p.liveMaxRate = std::clamp(static_cast<int>(ini.GetLongValue("Performance", "LiveMaxRate", p.liveMaxRate)), 0, 240);
                 p.liveJiggle = std::clamp(GetF(ini, "Performance", "LiveSoftSettle", p.liveJiggle), 0.0f, 1.0f);
                 p.bulgeRate = std::clamp(static_cast<int>(ini.GetLongValue("Performance", "BulgeRate", p.bulgeRate)), 1, 12);
             }
@@ -1026,6 +1029,7 @@ namespace {
             ini.SetBoolValue("Performance", "ColourOnChange", p.colourSmart);
             ini.SetDoubleValue("Performance", "ColourAll", p.colourFull);
             ini.SetBoolValue("Performance", "TimingLog", p.log);
+            ini.SetBoolValue("Performance", "TimingDetail", p.profile);
             ini.SetBoolValue("Performance", "DirectRim", p.direct);
             ini.SetBoolValue("Performance", "FitGirth", p.fitGirth);
             ini.SetBoolValue("Performance", "LiveShapes", p.live);
@@ -1033,6 +1037,8 @@ namespace {
             ini.SetLongValue("Performance", "LiveSmoothMax", p.liveSmoothMax);
             ini.SetDoubleValue("Performance", "LiveReach", p.liveReach);
             ini.SetBoolValue("Performance", "LiveLighting", p.liveNormals);
+            ini.SetBoolValue("Performance", "LiveSkipTiny", p.liveSkipTiny);
+            ini.SetLongValue("Performance", "LiveMaxRate", p.liveMaxRate);
             ini.SetDoubleValue("Performance", "LiveSoftSettle", p.liveJiggle);
             ini.SetLongValue("Performance", "BulgeRate", p.bulgeRate);
         }

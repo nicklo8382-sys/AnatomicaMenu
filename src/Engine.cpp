@@ -821,12 +821,16 @@ namespace {
         struct Act {
             std::unordered_map<std::string, std::unordered_map<std::string, float>> vals;   // shape -> key -> value
             std::unordered_set<std::string> cleared;   // shape|key taken off RaceMenu
+            std::unordered_set<std::string> covered;   // 2.7.6e: the shapes his found buffers really hold (the rest stay with RaceMenu)
+            std::string desc;                          // 2.7.6e: (what was found on him, for the log - written when it changes)
             std::vector<Buf> bufs;
             bool dirty = true, needRb = false, active = false;
             int ok = -1;               // his body has Anatomica's shapes and buffers Anatomica can write: -1 not looked yet
             const void* root = nullptr; double scanAt = -100.0, wroteAt = -100.0;
             int tier = 1;              // 0 blended every frame, 1 the update rate, 2 twice a second
             Tot from, to; double blendAt = 0.0, blendFor = 0.08; bool blendDone = true;   // (tier 0: blended from - to)
+            Tot shown;                 // 2.7.6c: what was last written (put straight back if the game rebuilds his body)
+            double writeAt = 0.0;      // 2.7.6c: (when it was written - the rate cap)
             std::unordered_map<std::string, std::pair<float, float>> spr;   // 2.7.6 (tier 0, soft settle): each shape's place and speed
             double simAt = 0.0, flatAt = 0.0;                               // (the last step; the last time a shape showed)
         };
@@ -867,11 +871,19 @@ namespace {
             }
             return true;
         }
+        bool HasBulge(RE::Actor* a) {   // 2.7.6f: his belly bulge written live (its update rate)
+            if (!On() || !a) return false;
+            std::lock_guard lk(g_lx);
+            auto it = g_act.find(a->GetFormID());
+            if (it == g_act.end() || it->second.ok != 1) return false;
+            for (auto& n : it->second.covered) if (n.starts_with("Anatomica Bulge")) return true;
+            return false;
+        }
         bool Has(RE::Actor* a) {
             if (!On() || !a) return false;
             std::lock_guard lk(g_lx);
             auto it = g_act.find(a->GetFormID());
-            return it != g_act.end() && it->second.ok == 1;
+            return it != g_act.end() && it->second.ok == 1 && it->second.covered.contains("Anatomica Pout");   // (2.7.6f: asked for the pout)
         }
         void Queue(const Buf& b, std::vector<std::uint8_t>&& data, std::uint32_t off, const std::vector<std::pair<std::uint32_t, std::uint32_t>>* runs = nullptr) {
             if (data.empty()) return;
@@ -904,6 +916,15 @@ namespace {
             Tot out;
             for (auto& [n, ab] : m) { const float v = ab.first + (ab.second - ab.first) * k; if (std::abs(v) > 1e-5f) out.emplace_back(n, v); }
             return out;
+        }
+        long g_skipFrames = 0;   // 2.7.6c
+        // (every shape within a hair of what was written)
+        bool Near(const Tot& a, const Tot& b, float eps) {
+            std::unordered_map<std::string, float> m;
+            for (auto& [n, v] : b) m[n] = v;
+            for (auto& [n, v] : a) { auto it = m.find(n); const float o = it == m.end() ? 0.0f : it->second; if (std::abs(v - o) > eps) return false; if (it != m.end()) m.erase(it); }
+            for (auto& [n, v] : m) if (std::abs(v) > eps) return false;
+            return true;
         }
         // tier 0's shapes now: blended from the last update to this one, or (soft settle) each shape on a spring towards it
         Tot Step(Act& st, double now, bool& done) {
@@ -954,13 +975,26 @@ namespace {
                     if (st.tier != 0 || st.ok != 1 || st.blendDone || st.bufs.empty()) continue;
                     bool done = false;
                     const Tot w = Step(st, now, done);
-                    for (auto& b : st.bufs) QueueBuilt(b, w);
-                    ++g_smoothFrames;
+                    // 2.7.6c (Performance options): skipped when it barely changed, or over the rate cap - never the last one
+                    bool write = true;
+                    if (!done) {
+                        if (g_perf.liveMaxRate > 0 && now - st.writeAt < 1.0 / g_perf.liveMaxRate - 0.002) write = false;
+                        if (write && g_perf.liveSkipTiny && Near(w, st.shown, 0.003f)) write = false;
+                    }
+                    if (write) {
+                        st.shown = w; st.writeAt = now;
+                        for (auto& b : st.bufs) QueueBuilt(b, w);
+                        ++g_smoothFrames;
+                    } else
+                        ++g_skipFrames;
                     if (done) st.blendDone = true;
                 }
             }
         }
         // each frame, in the drawing pass: what is waiting uploaded (only the bytes that changed), then the worker woken
+        void Scan(RE::Actor* actor, Act& st, double now);
+        bool Valid(const Act& st, RE::Actor* actor);
+        long g_quickBack = 0;   // 2.7.6c: (the minute's log: shapes put straight back in the drawing pass after a rebuild)
         void __stdcall Drain() {
             const double now = Now();
             g_drainAt = now;
@@ -969,6 +1003,21 @@ namespace {
             if (!ctx) return;
             const auto t0 = std::chrono::steady_clock::now();
             int faults = 0;
+            {   // 2.7.6c: the game rebuilt a body showing shapes this frame (dressing after a scene, an outfit, an overlay): its new
+                // buffers found and the shapes put straight back now - left to the next update (up to 80 ms) the belly went flat and
+                // came back (100 - 0 - 100). (The drawing pass runs on the game's main thread: the same one the update runs on.)
+                std::unique_lock lk(g_lx, std::try_to_lock);
+                if (lk.owns_lock())
+                    for (auto& [id, st] : g_act) {
+                        if (st.ok != 1 || st.bufs.empty() || st.shown.empty()) continue;
+                        auto* a = RE::TESForm::LookupByID<RE::Actor>(id);
+                        if (!a || !a->Is3DLoaded() || Valid(st, a)) continue;
+                        Scan(a, st, now);
+                        if (st.ok != 1) continue;
+                        for (auto& b : st.bufs) { QueueBuilt(b, st.shown); b.written = true; }
+                        ++g_quickBack;
+                    }
+            }
             {
                 std::unordered_map<void*, QE> q;
                 { std::lock_guard l(g_qx); q.swap(g_queue); }
@@ -998,14 +1047,29 @@ namespace {
             std::vector<Buf> keep;
             if (!root) { st.bufs.clear(); st.ok = 0; return; }
             std::vector<std::pair<std::uint32_t, const ShapeMorphs*>> bodies;
+            std::map<std::string, std::string> found;   // 2.7.6e: each of his shapes with a BODYTRI - what became of it (the log)
+            std::vector<std::pair<std::string, const ShapeMorphs*>> pieces;   // 2.7.6f: each piece with Anatomica's shapes in it
+            std::unordered_set<std::string> written;                          // ... and those with a buffer found
+            // 2.7.6g: the .tri files named on his body - a piece of the same mesh without the BODYTRI link on its own way up
+            // (3BA_Anus / 3BA_AnusRim) is looked up by name in them too
+            std::vector<std::string> tris;
+            RE::BSVisit::TraverseScenegraphGeometries(root, [&](RE::BSGeometry* geo) {
+                if (const auto tr = BodyTri(geo); !tr.empty() && std::find(tris.begin(), tris.end(), tr) == tris.end()) tris.push_back(tr);
+                return RE::BSVisit::BSVisitControl::kContinue;
+            });
             RE::BSVisit::TraverseScenegraphGeometries(root, [&](RE::BSGeometry* geo) {
                 auto* si = geo->GetGeometryRuntimeData().skinInstance.get();
                 auto* sp = si ? si->skinPartition.get() : nullptr;
                 if (!sp) return RE::BSVisit::BSVisitControl::kContinue;
-                const auto tri = BodyTri(geo);
+                const std::string gn = geo->name.c_str() ? geo->name.c_str() : "";
+                auto tri = BodyTri(geo);
+                if (tri.empty())
+                    for (auto& tr : tris)
+                        if (auto& tt = Tri(tr); tt.contains(gn) && !tt.at(gn).empty()) { tri = tr; found[gn] = "(its .tri found through the body) "; break; }
                 if (tri.empty()) return RE::BSVisit::BSVisitControl::kContinue;
                 const auto& t = Tri(tri);
-                if (auto f = t.find(geo->name.c_str()); f != t.end() && !f->second.empty()) bodies.emplace_back(sp->vertexCount, &f->second);
+                if (auto f = t.find(gn); f != t.end() && !f->second.empty()) { bodies.emplace_back(sp->vertexCount, &f->second); pieces.emplace_back(gn, &f->second); }
+                else if (t.size()) found[gn] = "none of Anatomica's shapes under this name in its .tri";
                 return RE::BSVisit::BSVisitControl::kContinue;
             });
             std::unordered_set<RE::BSGraphics::TriShape*> seen;
@@ -1017,13 +1081,18 @@ namespace {
                 const ShapeMorphs* m = nullptr;
                 for (auto& [n, sm] : bodies) if (n == sp->vertexCount) { m = sm; break; }
                 if (!m) return RE::BSVisit::BSVisitControl::kContinue;
+                const std::string gn = geo->name.c_str() ? geo->name.c_str() : "";
+                int got = 0, noRaw = 0, noVb = 0, shared = 0, bad = 0;
                 for (std::uint32_t pi = 0; pi < sp->numPartitions; ++pi) {
                     auto* t = sp->partitions[pi].buffData;
-                    if (!t || !t->rawVertexData || !t->vertexBuffer || !seen.insert(t).second) continue;
+                    if (!t || !t->rawVertexData) { ++noRaw; continue; }
+                    if (!t->vertexBuffer) { ++noVb; continue; }
+                    if (!seen.insert(t).second) { ++shared; continue; }
                     std::uint64_t raw = 0; std::memcpy(&raw, &sp->partitions[pi].vertexDesc, 8);
                     const std::uint32_t stride = static_cast<std::uint32_t>(raw & 0xF) * 4, n = sp->vertexCount;
                     BufDesc d{};
-                    if (stride < 12 || !GetDesc(t->vertexBuffer, d) || d.usage != 0 || d.byteWidth < stride * n) { ++skipped; continue; }
+                    if (stride < 12 || !GetDesc(t->vertexBuffer, d) || d.usage != 0 || d.byteWidth < stride * n) { ++skipped; ++bad; continue; }
+                    ++got;
                     Buf b;
                     for (auto& old : st.bufs)   // the same buffer as before: its base and what was written are kept
                         if (old.tri == t && old.vb == t->vertexBuffer) { b = std::move(old); b.geo = RE::NiPointer<RE::BSGeometry>(geo); break; }   // (2.7.6b: and the shape that holds it now)
@@ -1043,8 +1112,34 @@ namespace {
                     if (b.topoFor != m) MakeTopo(b, sp);
                     keep.push_back(std::move(b));
                 }
+                if (got) written.insert(gn);
+                auto& fd = found[gn];
+                if (!fd.empty()) fd += "; ";
+                fd += std::format("{} of {} parts written", got, sp->numPartitions);
+                if (noRaw) fd += std::format(", {} with no vertex copy", noRaw);
+                if (noVb) fd += std::format(", {} with no buffer", noVb);
+                if (shared) fd += std::format(", {} shared with a shape above", shared);
+                if (bad) fd += std::format(", {} not writable", bad);
                 return RE::BSVisit::BSVisitControl::kContinue;
             });
+            // 2.7.6e: the shapes these buffers hold - only those are taken off RaceMenu (the puffy ring styles live on the
+            // 3BA_Anus / 3BA_AnusRim pieces: when they were not found the styles were taken off RaceMenu and drawn nowhere)
+            // 2.7.6f: and only when every piece holding it was found - Gape, Pout, Puffy and Wink are on the body AND the
+            // 3BA_Anus / 3BA_AnusRim pieces: written on the body alone, the rim stayed put while the skin round it moved
+            st.covered.clear();
+            for (auto& b : keep) if (b.m) for (auto& [nm2, mo] : *b.m) st.covered.insert(nm2);
+            for (auto& [gn, sm] : pieces)
+                if (!written.contains(gn))
+                    for (auto& [nm2, mo] : *sm) st.covered.erase(nm2);
+            {
+                std::string dsc;
+                for (auto& [gn, why] : found) dsc += std::format("{}{}: {}", dsc.empty() ? "" : " | ", gn, why);
+                if (dsc != st.desc) {
+                    st.desc = dsc;
+                    const char* nm = actor->GetDisplayFullName();
+                    if (!dsc.empty()) logger::info("Anatomica live shapes: {} ({:08X}) - {}", nm ? nm : "?", actor->GetFormID(), dsc);
+                }
+            }
             const int was = st.ok;
             st.bufs = std::move(keep);
             st.ok = st.bufs.empty() ? 0 : 1;
@@ -1079,7 +1174,7 @@ namespace {
             auto& st = g_act[a->GetFormID()];
             const double now = Now();
             if (st.ok == -1 || (st.ok == 0 && now - st.scanAt > 5.0)) Scan(a, st, now);
-            if (st.ok != 1) { ++g_fallback; return false; }
+            if (st.ok != 1 || !st.covered.contains(name)) { ++g_fallback; return false; }   // (2.7.6e: a shape none of his found buffers hold: RaceMenu's)
             const std::string ck = std::string(name) + "|" + key;
             if (!st.cleared.contains(ck)) {   // taken off RaceMenu once (a value it holds from before stays in its rebuilds)
                 st.cleared.insert(ck);
@@ -1093,7 +1188,7 @@ namespace {
             if (!On() || !a || !Takes(name, key)) return false;
             std::lock_guard lk(g_lx);
             auto it = g_act.find(a->GetFormID());
-            if (it == g_act.end() || it->second.ok != 1) return false;
+            if (it == g_act.end() || it->second.ok != 1 || !it->second.covered.contains(name)) return false;   // (2.7.6e: not held here: RaceMenu's value)
             out = 0.0f;
             if (auto m = it->second.vals.find(name); m != it->second.vals.end())
                 if (auto k = m->second.find(key); k != m->second.end()) out = k->second;
@@ -1175,6 +1270,7 @@ namespace {
                     for (auto& b : st.bufs) {
                         if (!st.dirty && !rebuilt && !wasBlending && b.written) continue;
                         QueueBuilt(b, tot);
+                        st.shown = tot;
                         ++g_writes;
                         b.written = true;
                     }
@@ -1194,11 +1290,13 @@ namespace {
                                  "{} looks for the body (rebuilt / changed), {} shapes left to RaceMenu | men showing shapes: {} blended every frame, {} at the update rate, {} far away",
                                  g_writes, g_drawn, g_drawUs / 1000.0, g_bytes / 1048576.0, g_smoothFrames, g_rescans, g_fallback, t0, t1, t2);
                     if (g_rescans)
-                        logger::info("Anatomica live shapes: the body looked for again because - his 3D replaced {}, a skin part replaced {}, its vertex buffer replaced {}, the 3 s check {}",
-                                     g_whyRoot, g_whyPart, g_whyVb, g_whyAge);
+                        logger::info("Anatomica live shapes: the body looked for again because - his 3D replaced {}, a skin part replaced {}, its vertex buffer replaced {}, the 3 s check {} ({} put straight back in the same frame)",
+                                     g_whyRoot, g_whyPart, g_whyVb, g_whyAge, g_quickBack);
+                    if (g_skipFrames)
+                        logger::info("Anatomica live shapes: {} smoothed frames not written (barely changed, or over the rate cap)", g_skipFrames);
                 }
                 g_logAt = now; g_writes = 0; g_drawn = 0; g_drawUs = 0.0; g_bytes = 0.0; g_rescans = 0; g_fallback = 0; g_smoothFrames = 0;
-                g_whyRoot = g_whyPart = g_whyVb = g_whyAge = 0;
+                g_whyRoot = g_whyPart = g_whyVb = g_whyAge = 0; g_quickBack = 0; g_skipFrames = 0;
             }
         }
         // the option turned off (or it switched itself off): RaceMenu gets the shapes back, and our writes are undone
@@ -1246,7 +1344,58 @@ namespace {
     }
 
     // ---- one man, one tick
+    // 2.7.6d: what each part of the update takes (Performance page: "What each part of the update takes"), written once a
+    // minute with the setup's own counts - for finding what is slow on someone else's game
+    namespace Prof {
+        enum S { Find, Lock, Men, Virgin, Proc, Start, Canal, Partner, Gape, Direct, Ring, Depth, Bulge, Beast, Send, Busy,
+                 Prune, Align, Mu, Bridge, Forget, Colour, Live, Rebuild, Tail, N };
+        const char* const kName[N] = {"finding who is loaded", "waiting for the lock", "choosing the men", "virginity", "his update",
+            "start", "the hole and canal", "finding his partner", "gape", "rim bones (Direct)", "puffy ring", "the tip and depth", "belly bulge",
+            "beast gape", "sending the shapes", "busy check", "node cleanup", "bottoms lining up", "normal map (Mu)", "other mods (arousal, SkyrimNet)",
+            "forgetting men out of reach", "colour pass", "live shapes", "body rebuilds", "the timing line"};
+        std::array<double, N> us{}, tick{}, most{};
+        long ticks = 0, actors = 0, men = 0;
+        inline void Add(int s, double v) { us[s] += v; tick[s] += v; }
+        struct Lap {
+            bool on; std::chrono::steady_clock::time_point t; int cur;
+            explicit Lap(int c) : on(g_perf.profile), cur(c) { if (on) t = std::chrono::steady_clock::now(); }
+            void mark(int n) {
+                if (!on) return;
+                const auto x = std::chrono::steady_clock::now();
+                Add(cur, std::chrono::duration<double, std::micro>(x - t).count());
+                t = x; cur = n;
+            }
+            ~Lap() { if (on) Add(cur, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t).count()); }
+        };
+        void EndTick(std::size_t nAll) {
+            if (!g_perf.profile) return;
+            for (int i = 0; i < N; ++i) { most[i] = std::max(most[i], tick[i]); tick[i] = 0.0; }
+            ++ticks; actors += static_cast<long>(nAll);
+        }
+        void Log(double secs) {
+            if (!g_perf.profile || ticks == 0) { us.fill(0.0); most.fill(0.0); ticks = actors = men = 0; return; }
+            const double t = static_cast<double>(ticks);
+            auto part = [&](int a, int b) {
+                std::string o;
+                for (int i = a; i <= b; ++i) {
+                    if (us[i] < 1.0 && most[i] < 1.0) continue;
+                    o += std::format("{}{} {:.2f} ms ({:.2f} at most)", o.empty() ? "" : ", ", kName[i], us[i] / t / 1000.0, most[i] / 1000.0);
+                }
+                return o.empty() ? std::string("-") : o;
+            };
+            logger::info("Anatomica timing detail (last {:.0f} s, {} ticks; per tick on average, most in one tick): {}", secs, ticks, part(Find, Proc));
+            logger::info("Anatomica timing detail - his update ({:.1f} men a tick): {}", static_cast<double>(men) / t, part(Start, Busy));
+            logger::info("Anatomica timing detail - the rest: {}", part(Prune, Tail));
+            logger::info("Anatomica timing detail - setup: {:.0f} actors loaded on average | live shapes {} | rim on bones (Direct) {} | colour pass every {:.0f} s | "
+                         "slow check every {:.1f} s | body rebuilds a tick {}",
+                         static_cast<double>(actors) / t, g_perf.live ? "on" : "off", g_perf.direct ? "on" : "off", static_cast<double>(Colour::Interval()),
+                         static_cast<double>(g_perf.slowEvery), g_perf.rebuilds);
+            us.fill(0.0); most.fill(0.0); ticks = actors = men = 0;
+        }
+    }
+
     void Process(RE::Actor* act, St& s, float dt, double now, const std::vector<RE::Actor*>& others, RE::Actor* player) {
+        Prof::Lap lap(Prof::Start);
         if (!s.init) {   // pick up where a save left him
             s.init = true;
             s.dil = std::clamp(GetMorph(act, "AGDil", K), 0.0f, 1.0f);
@@ -1259,6 +1408,7 @@ namespace {
         const float decay = std::max(Glob(0x804, 30.0f), 0.5f), during = Glob(0x805, 0.5f), multi = std::max(Glob(0x807, 2.0f), 1.0f);
         const float rad = Glob(0x808, 3.0f), duringHold = Glob(0x80C, 2.0f);
         const Virgin::Mods vm = Virgin::For(act->GetFormID());   // his virginity / experience (Virginity page)
+        lap.mark(Prof::Canal);
         Canal c = CanalOf(act);
         if (c.ok) {   // the hole where his rim's bones really carry it (PPA drags it to the shaft), not where the pelvis alone puts it
             RE::NiPoint3 hc, hd;
@@ -1268,6 +1418,7 @@ namespace {
                 if (la > 0.5f * c.sc) { c.h = V(hc); c.a = a * (1.0f / la); }
             }
         }
+        lap.mark(Prof::Partner);
         RE::Actor* partner = nullptr;
         RE::Actor* atMan = nullptr;   // the man whose tip is at his entrance
         bool atEntrance = false;   // his tip is right at the hole (an almost-full pull-out): no left-over gape yet
@@ -1306,6 +1457,7 @@ namespace {
             }
             if (best) { partner = best; s.held = true; s.inLast = now; }
         }
+        lap.mark(Prof::Gape);
         float g = 0.0f, gd = 0.0f;
         if (partner) {
             // ---- being penetrated: dilation builds; the ring is held open by PPA, not by the morph
@@ -1369,6 +1521,7 @@ namespace {
         s.g = g;
         { std::lock_guard gl(g_gapeMx); g_gape[act->GetFormID()] = g; }
         Wink::SetGapeNow(act, gd);
+        lap.mark(Prof::Direct);
         // 2.7.4 Direct: the opening goes on the rim bones (Wink, below) - the gape morph stays at 0, so no body rebuilds
         const bool direct = g_perf.direct && !s.directFail && g_morph != nullptr;
         bool update = false;
@@ -1413,6 +1566,7 @@ namespace {
                              rimNow, s.rimRest, Wink::DirectAsked(act->GetFormID()));
             }
         }
+        lap.mark(Prof::Ring);
         {   // During sex page: the rim swells into a puffy ring while he is taken, and settles a few seconds after
             const float amt = During::Donut();
             const float want = (amt > 0.0f && (partner || atEntrance || s.inScene)) ? amt * Smooth(s.dil) : 0.0f;
@@ -1439,6 +1593,7 @@ namespace {
             SetMorph(act, "AGEp", K, s.ep);
             s.dilSent = s.dil;
         }
+        lap.mark(Prof::Depth);
         // During sex page: the hole sized to the schlong, the rim carried by the shaft, the inside opened, the belly bulge
         {
             const During::Want dw = During::Get();
@@ -1475,6 +1630,7 @@ namespace {
                 s.ringPos += (0.0f - s.ringPos) * std::min(1.0f, dt / 0.35f);
                 if (std::abs(s.ringPos) < 0.01f) s.ringPos = 0.0f;
             }
+            lap.mark(Prof::Bulge);
             // belly bulge: six sections that fill one after another from the base, a head at the front of the filled part
             // (six positions, neighbours blended) and knots low down. Each shape has its own slider family (BulgeNames).
             float bw[kNB]{};
@@ -1674,6 +1830,7 @@ namespace {
                     sent = v;
                 }
             };
+            lap.mark(Prof::Beast);
             // 2.6q: PPA leaves werewolves / Vampire Lords / werebears out of its scenes (it never tracks them as a performer),
             // so nothing opened him round one. Anatomica opens the hole itself (the Anatomica Gape shape on its own key): as
             // wide as his schlong is where it passes through the hole now - a knot or a thick base opens it further as it
@@ -1777,6 +1934,7 @@ namespace {
                 ease(s.beastHole, want, 0.15f, want > 0.0f ? 0.3f : 0.5f);   // opens on the push, closes on the pull-out
                 if (s.beastHole < 0.005f && want == 0.0f) s.beastHole = 0.0f;
             }
+            lap.mark(Prof::Send);
             if (direct) {   // 2.7.4: the opening (after sex, round a beast, round a thick one) and the pout on the rim bones
                 if (s.holeSent != 0.0f) send("Anatomica Gape", 0.0f, s.holeSent);
                 // 2.7.5: with live shapes the rim drawn out is its own shape again (written live, no rebuilds) - on the bones it
@@ -1801,7 +1959,7 @@ namespace {
                     if (s.bulge[i] > 1e-4f) anyOn = true;
                     if (was > 1e-4f) anySent = true;
                 }
-                const int rate = Live::Has(act) ? 12 : std::clamp(g_perf.bulgeRate, 1, 12);   // (2.7.5: live - every update, it costs nothing)
+                const int rate = Live::HasBulge(act) ? 12 : std::clamp(g_perf.bulgeRate, 1, 12);   // (2.7.5: live - every update, it costs nothing)
                 const double gap = rate >= 12 ? 0.0 : 1.0 / static_cast<double>(rate);   // 12 = every update (no limit)
                 const bool flat = !anyOn && anySent;
                 if (flat || (now - s.bulgeSentAt >= gap - 0.01 && dmax > (rate >= 12 ? 0.02f : 0.04f))) {
@@ -1814,6 +1972,7 @@ namespace {
             }
             { std::lock_guard gl(g_gapeMx); g_during[act->GetFormID()] = {tip.ok ? tip.depth : -100.0f, s.canal, s.ringPos, -1.0f, s.held}; }
         }
+        lap.mark(Prof::Busy);
         {   // 2.7.2: anything going on with him (the tick keeps him on the fast tick while there is)
             bool busy = partner || atEntrance || s.inScene || update || s.dil > 0.0f || s.donut > 0.0f || s.canal > 0.001f ||
                         std::abs(s.ringPos) > 0.001f || s.beastHole > 0.0f || now < s.testBulge;
@@ -2385,6 +2544,7 @@ namespace {
         auto* player = RE::PlayerCharacter::GetSingleton();
         if (!player || !player->Is3DLoaded()) return;
         const bool on = Glob(0x806, 1.0f) > 0.5f;
+        Prof::Lap tl(Prof::Find);   // 2.7.6d
         // everyone loaded nearby (partners can be anyone), and the men to look after
         std::vector<RE::Actor*> all{player};
         if (auto* pl = RE::ProcessLists::GetSingleton())
@@ -2394,7 +2554,9 @@ namespace {
                 if (all.size() > 80) break;
             }
         const auto t0 = std::chrono::steady_clock::now();
+        tl.mark(Prof::Lock);
         std::lock_guard lk(g_mx);
+        tl.mark(Prof::Men);
         g_nodesNow = now;
         if (on && g_morph) {
             // 2.7.2: who gets looked at how often - a man with someone close (about to start, or at it), or still gaping /
@@ -2427,20 +2589,30 @@ namespace {
                 } else ++g_ps.fast;
                 const float step = std::min(s.acc > 0.0f && tier == 1 ? s.acc : dt + s.acc, 1.0f);
                 s.acc = 0.0f;
+                tl.mark(Prof::Virgin);
                 Virgin::Watch(a);   // virgin or not: known (and OVirginity asked) before anything happens
+                tl.mark(Prof::Proc);
+                if (g_perf.profile) ++Prof::men;
                 Process(a, s, step, now, all, player);
+                tl.mark(Prof::Men);
             }
         }
+        tl.mark(Prof::Prune);
         PruneNodes();
+        tl.mark(Prof::Align);
         Align::Tick(all, dt, now);   // 2.5v: male / futa bottoms in vaginal animations, the bottom's schlong in PPA
+        tl.mark(Prof::Mu);
         Mu::Tick(all, now);          // 2.5v: MuDynamicNormalMap updates when the bulge / gape has really changed
+        tl.mark(Prof::Bridge);
         Bridge::Tick(player, all);   // other mods: arousal, SkyrimNet (paces itself)
+        tl.mark(Prof::Forget);
         // men out of reach: forget them (their morph stays as it is, saved by RaceMenu)
         for (auto it = g_st.begin(); it != g_st.end();) {
             auto* a = RE::TESForm::LookupByID<RE::Actor>(it->first);
             if (!a || !a->Is3DLoaded()) { std::lock_guard gl(g_gapeMx); g_gape.erase(it->first); g_colMem.erase(it->first); it = g_st.erase(it); }
             else ++it;
         }
+        tl.mark(Prof::Colour);
         // the colour pass (everything through RaceMenu's interface; or, with an older RaceMenu, just the ring here)
         if (now - g_lastCol > std::max(Colour::Interval(), 1.0f)) {
             g_lastCol = now;
@@ -2472,8 +2644,10 @@ namespace {
             for (auto* a : men) one(a);
             SoftButt::Tick(player, men);   // Jiggle page: the SMP soft butt on the men chosen (off by default)
         }
+        tl.mark(Prof::Live);
         Live::Apply(now);   // 2.7.5: the live shapes onto the bodies
-        Live::AfterFail();   // 2.7.5c: (switched itself off: RaceMenu takes the shapes back)
+        Live::AfterFail();
+        tl.mark(Prof::Rebuild);   // 2.7.5c: (switched itself off: RaceMenu takes the shapes back)
         // 2.7.2: the body rebuilds asked this tick - the man being taken (and you) now, the rest a few per tick
         {
             std::vector<std::pair<float, RE::Actor*>> later;
@@ -2500,6 +2674,8 @@ namespace {
             for (auto* a : nowList) g_morph->UpdateModelWeight(a, false);
             g_ps.rb += static_cast<long>(nowList.size());
         }
+        tl.mark(Prof::Tail);
+        Prof::EndTick(all.size());
         // 2.7.2: the timing line (General page)
         {
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -2517,6 +2693,7 @@ namespace {
                                  g_chg[0].exchange(0), g_chg[1].exchange(0), g_chg[2].exchange(0), g_chg[3].exchange(0), g_chg[4].exchange(0),
                                  g_perf.direct ? "yes (Direct)" : "no (Classic)");
                 }
+                Prof::Log(now - g_ps.from);
                 g_ps = PerfStat{};
                 g_ps.from = now;
             }
@@ -2761,6 +2938,18 @@ namespace Engine {
                 }
                 help("Men showing shapes further from you than this get them twice a second (a scene across the room still shows, "
                      "for very little).");
+                ch |= Tr::Checkbox("Skip writes that barely change", &p.liveSkipTiny);
+                help("On (recommended): a frame whose shapes are almost exactly the last one's is not written again - you can't see the "
+                     "difference, and it saves most of the writes while he holds still or moves slowly.");
+                {
+                    static const char* kRate[4] = {"Every frame", "60 a second", "45 a second", "30 a second"};
+                    static const int   kRateV[4] = {0, 60, 45, 30};
+                    int ri = 0;
+                    for (int i = 0; i < 4; ++i) if (kRateV[i] == p.liveMaxRate) ri = i;
+                    if (Tr::Combo("Smooth writes at most", &ri, kRate, 4)) { p.liveMaxRate = kRateV[ri]; ch = true; }
+                }
+                help("How often the smoothest men's shapes are written. Every frame is the smoothest; 60 or 30 a second costs less "
+                     "on a busy CPU (each write is about 0.1-0.3 ms of work per man) and still looks smooth.");
                 ch |= Tr::Checkbox("Lighting follows the shapes", &p.liveNormals);
                 help("The light and shine on the belly, the rim and the ring turned with the surface as it stretches, so a bulge is lit "
                      "as a round shape instead of a flat one pushed out. Costs a little more each write. Off = the shapes move, the "
@@ -2775,6 +2964,14 @@ namespace Engine {
             }
         }
         ch |= Tr::Checkbox("Timing line in the log once a minute", &p.log);
+        if (p.log) {
+            ImGuiMCP::Indent();
+            ch |= Tr::Checkbox("What each part of the update takes", &p.profile);
+            help("Adds a few lines to AnatomicaMenu.log once a minute: how long each part of Anatomica's update took (on average and "
+                 "at most in one update), how many men it looked after, and the setup it ran on. Costs next to nothing. Turn it on and "
+                 "send the log if Anatomica seems slow on your game - it shows which part to look at.");
+            ImGuiMCP::Unindent();
+        }
         help("AnatomicaMenu.log: how long Anatomica's update takes, how many men got fast / slow / no updates, body "
              "rebuilds and the colour pass.");
         if (Tr::Button("Performance defaults")) { p = PerfSettings{}; ch = true; }

@@ -48,6 +48,7 @@ namespace Engine {
         bool colourSmart = true;    // colour pass: only men showing, only on a change
         float colourFull = 120.0f;  // ... men showing looked at again this often anyway (s); dressed men only when they undress
         bool log = true;            // timing line in the log once a minute
+        bool profile = false;       // 2.7.6d: ... and what each part of the update took (for finding what is slow on a setup)
         bool direct = true;         // 2.7.4: the rim's opening and pout moved with its bones (no body rebuilds); off = Classic (morphs)
         int bulgeRate = 12;         // 2.7.4b: belly bulge body updates a second at most (12 = every update, as before - the default: it follows his strokes)
         bool fitGirth = false;      // 2.7.4 (Direct, experimental, off): the bones open the hole further round a thick partner - PPA does it better with a higher "widest he can open"
@@ -56,6 +57,8 @@ namespace Engine {
         int liveSmoothMax = 2;      // 2.7.5c: ... at most this many men
         float liveReach = 25.0f;    // 2.7.5c: full update rate within this (metres), twice a second past it
         bool liveNormals = true;    // 2.7.6: the lighting turned with the stretched surface (a round belly lit as round)
+        bool liveSkipTiny = true;   // 2.7.6c: a frame's write skipped when the shapes barely changed since the last one
+        int liveMaxRate = 0;        // 2.7.6c: the smoothest men written at most this many times a second (0 = every frame)
         float liveJiggle = 0.3f;    // 2.7.6: soft settle - the smoothest men's shapes on a spring (0 = none, 1 = most wobble)
     };
     PerfSettings& Perf();
