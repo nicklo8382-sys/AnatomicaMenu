@@ -65,10 +65,23 @@ namespace {
     constexpr const char* kEsp = "AnatomicaGape.esp";
     constexpr const char* K = "AnatomicaGape";   // the morph key everything of ours is stored under
 
+    // 2.7.6h: the global looked up once, not every call - LookupForm finds Anatomica.esp by name in the whole plugin list each
+    // time, and with a dozen of them read for every man every update it was most of the update (about 1.8 ms of 2.2 a tick)
     float Glob(RE::FormID id, float def) {
-        if (auto* dh = RE::TESDataHandler::GetSingleton())
-            if (auto* g = dh->LookupForm<RE::TESGlobal>(id, kEsp)) return g->value;
-        return def;
+        static std::mutex mx;
+        static std::unordered_map<RE::FormID, std::pair<RE::TESGlobal*, double>> cache;   // (the global, or when it was last not found)
+        RE::TESGlobal* g = nullptr;
+        {
+            std::lock_guard lk(mx);
+            auto it = cache.find(id);
+            if (it != cache.end() && it->second.first) g = it->second.first;
+            else if (it == cache.end() || Now() - it->second.second > 2.0) {   // (not found yet: looked for again every 2 s)
+                auto* dh = RE::TESDataHandler::GetSingleton();
+                g = dh ? dh->LookupForm<RE::TESGlobal>(id, kEsp) : nullptr;
+                cache[id] = { g, Now() };
+            }
+        }
+        return g ? g->value : def;
     }
 
     struct V {
@@ -1050,6 +1063,7 @@ namespace {
             std::map<std::string, std::string> found;   // 2.7.6e: each of his shapes with a BODYTRI - what became of it (the log)
             std::vector<std::pair<std::string, const ShapeMorphs*>> pieces;   // 2.7.6f: each piece with Anatomica's shapes in it
             std::unordered_set<std::string> written;                          // ... and those with a buffer found
+            std::unordered_set<RE::BSGraphics::TriShape*> kept;               // 2.7.6h: the buffers really written (a piece sharing one counts as written)
             // 2.7.6g: the .tri files named on his body - a piece of the same mesh without the BODYTRI link on its own way up
             // (3BA_Anus / 3BA_AnusRim) is looked up by name in them too
             std::vector<std::string> tris;
@@ -1087,7 +1101,7 @@ namespace {
                     auto* t = sp->partitions[pi].buffData;
                     if (!t || !t->rawVertexData) { ++noRaw; continue; }
                     if (!t->vertexBuffer) { ++noVb; continue; }
-                    if (!seen.insert(t).second) { ++shared; continue; }
+                    if (!seen.insert(t).second) { ++shared; if (kept.contains(t)) ++got; continue; }   // (2.7.6h: written through the shape above - RaceMenu's overlay copy came first and the body read as not written)
                     std::uint64_t raw = 0; std::memcpy(&raw, &sp->partitions[pi].vertexDesc, 8);
                     const std::uint32_t stride = static_cast<std::uint32_t>(raw & 0xF) * 4, n = sp->vertexCount;
                     BufDesc d{};
@@ -1110,9 +1124,10 @@ namespace {
                     }
                     b.m = m;
                     if (b.topoFor != m) MakeTopo(b, sp);
+                    kept.insert(t);
                     keep.push_back(std::move(b));
                 }
-                if (got) written.insert(gn);
+                if (got == static_cast<int>(sp->numPartitions)) written.insert(gn);   // (2.7.6h: every part of it)
                 auto& fd = found[gn];
                 if (!fd.empty()) fd += "; ";
                 fd += std::format("{} of {} parts written", got, sp->numPartitions);
@@ -1435,7 +1450,13 @@ namespace {
                     if (auto* op = Node(oroot, "NPC Pelvis [Pelv]")) nearest = std::min(nearest, Len(V(op->world.translate) - c.pelvis));
                 }
                 const int in = Inside(c, o, rad);
-                if (in == 2) { partner = o; break; }
+                // 2.7.6h: two in him at once (a double): the one already in him stays the one - the first found used to win,
+                // the pick swapped between them from update to update and the belly bulge jumped between their two depths
+                if (in == 2) {
+                    if (!partner || o->GetFormID() == s.lastP) partner = o;
+                    if (o->GetFormID() == s.lastP) break;
+                    continue;
+                }
                 if (in == 1 && s.was) { atEntrance = true; atMan = o; }   // only the man already in him (not someone walking past)
             }
         // the hold: the bone check alone flickers (a shaft a little off his canal's centre drops out of it every other

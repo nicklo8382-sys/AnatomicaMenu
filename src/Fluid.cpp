@@ -2981,8 +2981,18 @@ namespace Fluid {
     namespace {
         // shaft[i]: the vertex belongs to the shaft (weighted at least half to Genitals01-06) - not the scrotum, the base
         // skin or the pelvis, which hang across the entrance when he is deep and pulled the measured centre down
-        struct Girth { Surface s; double readAt = 0.0; std::vector<std::uint8_t> shaft; };
+        struct Girth { Surface s; double readAt = 0.0; std::vector<std::uint8_t> shaft; double posedAt = -1.0; bool posedOk = false; };
+        // 2.7.6h: his schlong posed once an update, not once for every man and every question asked of it - in a group scene
+        // each man in turn posed every partner's whole schlong (finding his partner went to 1.4 ms an update with 3 men)
+        bool PoseNow(Girth& G) {
+            const double t = Now();
+            if (G.posedAt > 0.0 && t - G.posedAt < 0.04) return G.posedOk;
+            G.posedOk = G.s.Pose();
+            G.posedAt = t;
+            return G.posedOk;
+        }
         void ReadGirth(Girth& G, RE::BSGeometry* geo, std::uint32_t most) {
+            G.posedAt = -1.0;
             G.s.Read(geo, [](const V3&) { return true; }, std::max(1, static_cast<int>(most / 1500)));
             G.shaft.assign(G.s.v.size(), 1);
             auto* si = geo ? geo->GetGeometryRuntimeData().skinInstance.get() : nullptr;
@@ -3015,7 +3025,7 @@ namespace Fluid {
             ReadGirth(G, geo, most);
             G.readAt = now;
         }
-        if (!G.s.ok || !G.s.Pose()) return -1.0f;
+        if (!G.s.ok || !PoseNow(G)) return -1.0f;
         const V3 c(point), n = Norm(V3(normal));
         // the vertices in a thin slice through the plane: their spread round the slice's centre is his thickness there
         std::vector<V3> sl;
@@ -3064,7 +3074,7 @@ namespace Fluid {
             ReadGirth(G, geo, most);
             G.readAt = now;
         }
-        if (!G.s.ok || !G.s.Pose()) return out;
+        if (!G.s.ok || !PoseNow(G)) return out;
         const size_t step = std::max<size_t>(1, G.s.wp.size() / static_cast<size_t>(n));
         for (size_t k = 0; k < G.s.wp.size(); k += step) out.push_back({G.s.wp[k].x, G.s.wp[k].y, G.s.wp[k].z});
         return out;
@@ -3262,7 +3272,7 @@ namespace Fluid {
             ReadGirth(G, geo, most);
             G.readAt = now;
         }
-        if (!G.s.ok || !G.s.Pose()) return 0;
+        if (!G.s.ok || !PoseNow(G)) return 0;
         const V3 o(origin), n = Norm(V3(axis));
         const float r2 = radius * radius;
         int cnt = 0;
@@ -3404,7 +3414,7 @@ namespace Fluid {
             ReadGirth(G, geo, most);
             G.readAt = now;
         }
-        if (!G.s.ok || !G.s.Pose()) return out;
+        if (!G.s.ok || !PoseNow(G)) return out;
         const V3 o(origin), n = Norm(V3(axis)), rt = Norm(V3(right)), upv = Norm(V3(up));
         V3 dirs[16];
         for (int q = 0; q < nDirs; ++q) {
