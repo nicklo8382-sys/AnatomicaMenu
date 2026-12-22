@@ -691,6 +691,7 @@ namespace {
             std::vector<std::array<std::uint32_t, 3>> tris;     // the triangles with a moved vertex
             std::vector<std::int32_t> slot;                     // vertex (from lo) -> its place in vn, -1 none
             std::vector<RE::NiPoint3> s0;                       // each vn's surface direction on the base (face directions summed)
+            std::vector<std::pair<std::uint32_t, std::uint32_t>> runs;   // 2.7.6b: the stretches really touched (bytes from lo: start, length) - the belly and the rim are far apart
         };
         struct Buf {
             std::shared_ptr<void> hold;   // the vertex buffer, held (AddRef) for as long as we may write it
@@ -732,6 +733,20 @@ namespace {
             if (!idxOk) T.tris.clear();
             for (auto& tr : T.tris) for (auto v : tr) { lo = std::min(lo, v); hi = std::max(hi, v + 1u); }
             T.lo = lo; T.hi = hi;
+            {   // 2.7.6b: only the stretches touched are uploaded (a gap of more than 48 untouched vertices splits them)
+                std::vector<char> w(hi - lo, 0);
+                for (std::uint32_t i = lo; i < hi; ++i) if (mv[i]) w[i - lo] = 1;
+                for (auto& tr : T.tris) for (auto v : tr) w[v - lo] = 1;
+                std::uint32_t i = 0;
+                while (i < hi - lo) {
+                    while (i < hi - lo && !w[i]) ++i;
+                    if (i >= hi - lo) break;
+                    std::uint32_t j = i, last = i;
+                    while (j < hi - lo && j - last <= 48) { if (w[j]) last = j; ++j; }
+                    T.runs.emplace_back(i * b.stride, (last + 1 - i) * b.stride);
+                    i = last + 1;
+                }
+            }
             if (T.tris.empty() || !b.hasN) return;
             T.slot.assign(hi - lo, -1);
             for (auto& tr : T.tris) for (auto v : tr) if (T.slot[v - lo] < 0) { T.slot[v - lo] = static_cast<std::int32_t>(T.vn.size()); T.vn.push_back(v); }
@@ -819,7 +834,7 @@ namespace {
         long g_writes = 0, g_rescans = 0, g_fallback = 0, g_smoothFrames = 0; double g_logAt = 0.0;
         // the drawing pass's queue (tiers 1 and 2)
         std::mutex g_qx;
-        struct QE { std::shared_ptr<void> hold; std::vector<std::uint8_t> data; std::uint32_t off = 0; };
+        struct QE { std::shared_ptr<void> hold; std::vector<std::uint8_t> data; std::uint32_t off = 0; std::vector<std::pair<std::uint32_t, std::uint32_t>> runs; };   // (runs empty: all of data)
         std::unordered_map<void*, QE> g_queue;
         // 2.7.6: tier 0 built off the drawing thread - a worker woken by each frame's drawing pass builds the next frame
         std::mutex g_wm; std::condition_variable g_wcv; bool g_wake = false; std::atomic<bool> g_quit{false}; bool g_worker = false;
@@ -858,24 +873,30 @@ namespace {
             auto it = g_act.find(a->GetFormID());
             return it != g_act.end() && it->second.ok == 1;
         }
-        void Queue(const Buf& b, std::vector<std::uint8_t>&& data, std::uint32_t off) {
+        void Queue(const Buf& b, std::vector<std::uint8_t>&& data, std::uint32_t off, const std::vector<std::pair<std::uint32_t, std::uint32_t>>* runs = nullptr) {
             if (data.empty()) return;
             std::lock_guard q(g_qx);
             auto& e = g_queue[b.vb];
+            if (!e.data.empty() && e.off == off && e.data.size() == data.size()) {   // (the same stretch waiting: replaced)
+                e.data = std::move(data); e.hold = b.hold;
+                if (!runs || runs->empty()) e.runs.clear(); else if (!e.runs.empty()) e.runs = *runs;
+                return;
+            }
             if (!e.data.empty() && (e.off != off || e.data.size() != data.size())) {   // (a different range waiting: the two joined)
                 const std::uint32_t lo = std::min(e.off, off), hi = std::max<std::uint32_t>(e.off + static_cast<std::uint32_t>(e.data.size()), off + static_cast<std::uint32_t>(data.size()));
                 if (lo + (hi - lo) <= b.base.size()) {
                     std::vector<std::uint8_t> j(b.base.begin() + lo, b.base.begin() + hi);
                     std::memcpy(j.data() + (e.off - lo), e.data.data(), e.data.size());
                     std::memcpy(j.data() + (off - lo), data.data(), data.size());
-                    e.data = std::move(j); e.off = lo; e.hold = b.hold; return;
+                    e.data = std::move(j); e.off = lo; e.hold = b.hold; e.runs.clear(); return;
                 }
             }
             e.hold = b.hold;
             e.data = std::move(data);
             e.off = off;
+            if (runs) e.runs = *runs; else e.runs.clear();
         }
-        void QueueBuilt(const Buf& b, const Tot& w) { Queue(b, Build(b, w), b.t.lo * b.stride); }
+        void QueueBuilt(const Buf& b, const Tot& w) { Queue(b, Build(b, w), b.t.lo * b.stride, &b.t.runs); }
         Tot Lerp(const Tot& a, const Tot& b, float k) {
             std::unordered_map<std::string, std::pair<float, float>> m;
             for (auto& [n, v] : a) m[n].first = v;
@@ -951,7 +972,16 @@ namespace {
             {
                 std::unordered_map<void*, QE> q;
                 { std::lock_guard l(g_qx); q.swap(g_queue); }
-                for (auto& [vb, e] : q) { faults += SafeUpload(ctx, vb, e.data.data(), e.off, static_cast<std::uint32_t>(e.data.size())); ++g_drawn; g_bytes += e.data.size(); }
+                for (auto& [vb, e] : q) {
+                    if (e.runs.empty()) { faults += SafeUpload(ctx, vb, e.data.data(), e.off, static_cast<std::uint32_t>(e.data.size())); g_bytes += e.data.size(); }
+                    else
+                        for (auto& [st, len] : e.runs) {
+                            if (static_cast<std::size_t>(st) + len > e.data.size()) continue;
+                            faults += SafeUpload(ctx, vb, e.data.data() + st, e.off + st, len);
+                            g_bytes += len;
+                        }
+                    ++g_drawn;
+                }
             }
             g_drawUs += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
             { std::lock_guard l(g_wm); g_wake = true; }
@@ -996,7 +1026,7 @@ namespace {
                     if (stride < 12 || !GetDesc(t->vertexBuffer, d) || d.usage != 0 || d.byteWidth < stride * n) { ++skipped; continue; }
                     Buf b;
                     for (auto& old : st.bufs)   // the same buffer as before: its base and what was written are kept
-                        if (old.tri == t && old.vb == t->vertexBuffer) { b = std::move(old); break; }
+                        if (old.tri == t && old.vb == t->vertexBuffer) { b = std::move(old); b.geo = RE::NiPointer<RE::BSGeometry>(geo); break; }   // (2.7.6b: and the shape that holds it now)
                     if (!b.tri) {
                         b.geo = RE::NiPointer<RE::BSGeometry>(geo); b.tri = t; b.vb = t->vertexBuffer;
                         AddRef(b.vb);
