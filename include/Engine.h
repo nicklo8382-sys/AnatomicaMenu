@@ -60,6 +60,9 @@ namespace Engine {
         bool liveSkipTiny = true;   // 2.7.6c: a frame's write skipped when the shapes barely changed since the last one
         int liveMaxRate = 0;        // 2.7.6c: the smoothest men written at most this many times a second (0 = every frame)
         float liveJiggle = 0.3f;    // 2.7.6: soft settle - the smoothest men's shapes on a spring (0 = none, 1 = most wobble)
+        bool handPress = true;      // 2.7.7: hands (and fingers) press dents into his butt instead of sinking through it (live shapes)
+        float handPressMax = 2.5f;  // ... pressed in at most this far (units)
+        float handPressSoft = 1.2f; // ... how far round the hand the skin is drawn in with it (units)
     };
     PerfSettings& Perf();
     bool PerfSection();                           // its menu section (true = changed)

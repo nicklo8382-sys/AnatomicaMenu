@@ -874,6 +874,9 @@ namespace {
                 p.liveSkipTiny = ini.GetBoolValue("Performance", "LiveSkipTiny", p.liveSkipTiny);
                 p.liveMaxRate = std::clamp(static_cast<int>(ini.GetLongValue("Performance", "LiveMaxRate", p.liveMaxRate)), 0, 240);
                 p.liveJiggle = std::clamp(GetF(ini, "Performance", "LiveSoftSettle", p.liveJiggle), 0.0f, 1.0f);
+                p.handPress = ini.GetBoolValue("Performance", "HandPress", p.handPress);   // 2.7.7
+                p.handPressMax = std::clamp(GetF(ini, "Performance", "HandPressMax", p.handPressMax), 0.2f, 6.0f);
+                p.handPressSoft = std::clamp(GetF(ini, "Performance", "HandPressSoft", p.handPressSoft), 0.0f, 4.0f);
                 p.bulgeRate = std::clamp(static_cast<int>(ini.GetLongValue("Performance", "BulgeRate", p.bulgeRate)), 1, 12);
             }
             g.loadDelay = GetF(ini, "Colour", "LoadDelay", g.loadDelay);
@@ -1039,6 +1042,9 @@ namespace {
             ini.SetBoolValue("Performance", "LiveLighting", p.liveNormals);
             ini.SetBoolValue("Performance", "LiveSkipTiny", p.liveSkipTiny);
             ini.SetLongValue("Performance", "LiveMaxRate", p.liveMaxRate);
+            ini.SetBoolValue("Performance", "HandPress", p.handPress);
+            ini.SetDoubleValue("Performance", "HandPressMax", p.handPressMax);
+            ini.SetDoubleValue("Performance", "HandPressSoft", p.handPressSoft);
             ini.SetDoubleValue("Performance", "LiveSoftSettle", p.liveJiggle);
             ini.SetLongValue("Performance", "BulgeRate", p.bulgeRate);
         }
