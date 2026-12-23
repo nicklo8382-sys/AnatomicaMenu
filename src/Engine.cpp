@@ -959,28 +959,48 @@ namespace {
         // 2.7.6j: only the vertices that changed since the last frame sent (a slow stroke moves a few hundred, not the whole
         // belly) - once every 120 sends it all goes again, in case the game wrote the buffer in between
         long g_deltaSaved = 0;
-        void QueueBuilt(const Buf& b, const Tot& w) {
+        // 2.7.6l: what was sent, for the log - every vertex changed, those kept as they were (moved too little), and the bytes
+        // of the small sends against the whole-region ones (after a rebuild, and every 120 sends)
+        long long g_vChanged = 0, g_vKept = 0;
+        double    g_deltaB = 0.0, g_fullB = 0.0;
+        long      g_fullN = 0;
+        // exact = false (a frame in the middle of a blend): a vertex that moved less than 0.005 units since what the card holds
+        // is left as the card holds it - the edge of the bulge, barely moving, was sent again every frame with the rest of it
+        // (a whole vertex each: its position, lighting and skin together). The last frame of a blend is exact, so nothing is
+        // left off by the end
+        void QueueBuilt(const Buf& b, const Tot& w, bool exact = true) {
             auto v = Build(b, w);
             if (v.empty()) return;
             const std::uint32_t off = b.t.lo * b.stride;
             if (b.last.size() == v.size() && ++b.sinceFull < 120) {
                 std::vector<std::pair<std::uint32_t, std::uint32_t>> runs;
                 const std::uint32_t st = b.stride, n = static_cast<std::uint32_t>(v.size() / st);
+                const bool keepTiny = !exact && g_perf.liveSkipTiny;
                 std::int64_t r0 = -1, rl = -1;
                 for (std::uint32_t i = 0; i < n; ++i) {
-                    if (std::memcmp(v.data() + static_cast<std::size_t>(i) * st, b.last.data() + static_cast<std::size_t>(i) * st, st) == 0) continue;
+                    std::uint8_t* const vi = v.data() + static_cast<std::size_t>(i) * st;
+                    const std::uint8_t* const li = b.last.data() + static_cast<std::size_t>(i) * st;
+                    if (std::memcmp(vi, li, st) == 0) continue;
+                    if (keepTiny) {
+                        const RE::NiPoint3 d = PosAt(vi, b.full) - PosAt(li, b.full);
+                        if (d.x * d.x + d.y * d.y + d.z * d.z < 0.005f * 0.005f) { std::memcpy(vi, li, st); ++g_vKept; continue; }
+                    }
+                    ++g_vChanged;
                     if (r0 >= 0 && i - rl > 16) { runs.emplace_back(static_cast<std::uint32_t>(r0) * st, static_cast<std::uint32_t>(rl - r0 + 1) * st); r0 = -1; }
                     if (r0 < 0) r0 = i;
                     rl = i;
                 }
                 if (r0 >= 0) runs.emplace_back(static_cast<std::uint32_t>(r0) * st, static_cast<std::uint32_t>(rl - r0 + 1) * st);
                 if (runs.empty()) { ++g_deltaSaved; return; }   // (nothing changed: nothing sent)
+                for (auto& r : runs) g_deltaB += r.second;
                 b.last = v;
                 Queue(b, std::move(v), off, &runs);
                 return;
             }
             b.sinceFull = 0;
             b.last = v;
+            for (auto& r : b.t.runs) g_fullB += r.second;
+            ++g_fullN;
             Queue(b, std::move(v), off, &b.t.runs);
         }
         Tot Lerp(const Tot& a, const Tot& b, float k) {
@@ -1057,7 +1077,7 @@ namespace {
                     }
                     if (write) {
                         st.shown = w; st.writeAt = now;
-                        for (auto& b : st.bufs) QueueBuilt(b, w);
+                        for (auto& b : st.bufs) QueueBuilt(b, w, done);
                         ++g_smoothFrames;
                     } else
                         ++g_skipFrames;
@@ -1378,9 +1398,13 @@ namespace {
                     if (g_skipFrames || g_deltaSaved)
                         logger::info("Anatomica live shapes: {} smoothed frames not written (barely changed, or over the rate cap), {} sends with no vertex changed",
                                      g_skipFrames, g_deltaSaved);
+                    if (g_vChanged || g_vKept || g_fullN)
+                        logger::info("Anatomica live shapes: sent - {:.1f} MB in small sends ({} vertices changed, {} more moved too little and were kept as they were), {:.1f} MB in {} whole-region sends (after a rebuild, or every 120)",
+                                     g_deltaB / 1048576.0, g_vChanged, g_vKept, g_fullB / 1048576.0, g_fullN);
                 }
                 g_logAt = now; g_writes = 0; g_drawn = 0; g_drawUs = 0.0; g_bytes = 0.0; g_rescans = 0; g_fallback = 0; g_smoothFrames = 0;
                 g_whyRoot = g_whyPart = g_whyVb = g_whyAge = 0; g_quickBack = 0; g_skipFrames = 0; g_deltaSaved = 0;
+                g_vChanged = g_vKept = 0; g_deltaB = g_fullB = 0.0; g_fullN = 0;
             }
         }
         // 2.7.6i: right after Anatomica asks RaceMenu to rebuild a man (his shapes RaceMenu keeps: looseness, the lasting swell,
