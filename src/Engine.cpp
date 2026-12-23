@@ -511,6 +511,7 @@ namespace {
         float bulgeReach = 0.0f;                 // 2.5: how deep his strokes have been reaching (the head's travel)
         float grow = 0.0f, fillHold = 0.0f;      // 2.5 build-up: how far grown (0-1), how far the held shaft reaches
         double moveT = 0.0;                      // 2.5 travelling: its phase (radians)
+        float moveAct = 0.0f;                    // 2.7.6i: how much he is moving (0 still - 1 stroking), eased
         double lastPush = -100.0; float strokeT = 1.2f;   // 2.5g: when the last thrust began, the time between thrusts
         float tw = 0.0f, twWant = 0.0f; double twNext = 0.0;   // 2.5 twitching
         float bellyG = 0.0f, rndB = 0.0f, hipF = 0.0f;
@@ -1266,6 +1267,8 @@ namespace {
                     Scan(actor, st, now);
                     rebuilt = true;
                     if (st.ok != 1) { (void)before; ++it; continue; }
+                    if (!stillOk && !st.shown.empty())   // 2.7.6i: (rebuilt: what he showed back on at once, not a frame later)
+                        for (auto& b : st.bufs) { QueueBuilt(b, st.shown); b.written = true; }
                 }
                 if (st.tier == 0) {   // blended every frame in the drawing pass, from where it is now to the new shapes
                     if (st.dirty || rebuilt) {
@@ -1313,6 +1316,21 @@ namespace {
                 g_logAt = now; g_writes = 0; g_drawn = 0; g_drawUs = 0.0; g_bytes = 0.0; g_rescans = 0; g_fallback = 0; g_smoothFrames = 0;
                 g_whyRoot = g_whyPart = g_whyVb = g_whyAge = 0; g_quickBack = 0; g_skipFrames = 0;
             }
+        }
+        // 2.7.6i: right after Anatomica asks RaceMenu to rebuild a man (his shapes RaceMenu keeps: looseness, the lasting swell,
+        // a rim on morphs) - if the rebuild has already replaced his buffers, the live shapes go back on before the frame is drawn
+        // (left to the drawing pass, a rebuild late in the frame showed one frame of him flat: the bulge "reset" now and then)
+        void AfterRebuild(RE::Actor* a) {
+            if (!On() || !a) return;
+            std::lock_guard lk(g_lx);
+            auto it = g_act.find(a->GetFormID());
+            if (it == g_act.end()) return;
+            auto& st = it->second;
+            if (st.ok != 1 || st.bufs.empty() || st.shown.empty() || Valid(st, a)) return;
+            Scan(a, st, Now());
+            if (st.ok != 1) return;
+            for (auto& b : st.bufs) { QueueBuilt(b, st.shown); b.written = true; }
+            ++g_quickBack;
         }
         // the option turned off (or it switched itself off): RaceMenu gets the shapes back, and our writes are undone
         void Off() {
@@ -1692,12 +1710,18 @@ namespace {
                     const float range = std::max(10.0f, s.bulgeReach - dw.bulgeStart);
                     float p = test ? 0.55f + 0.45f * std::sin(static_cast<float>(now) * 1.6f)
                                    : std::clamp((tip.depth - dw.bulgeStart) / range, 0.0f, 1.0f);
-                    // travelling: up and back at its own pace - 100% = once per thrust (his pace), kept when he is still
-                    s.moveT += dt * 6.2831853 * dw.travelSpeed / std::clamp(s.strokeT, 0.35f, 4.0f);
+                    // 2.7.6i: how much he is moving - travelling, twitching and the tentacle's sway follow it, so when they hold
+                    // still the bulge holds still at the depth he is at (it kept on travelling as if he were still stroking)
+                    {
+                        const float want = test ? 1.0f : std::clamp((std::abs(vel) - 0.5f) / 3.0f, 0.0f, 1.0f);
+                        s.moveAct += (want - s.moveAct) * std::min(1.0f, dt / (want > s.moveAct ? 0.15f : 0.8f));
+                    }
+                    // travelling: up and back at its own pace - 100% = once per thrust (his pace)
+                    s.moveT += dt * s.moveAct * 6.2831853 * dw.travelSpeed / std::clamp(s.strokeT, 0.35f, 4.0f);
                     if (s.moveT > 6283.1853) s.moveT -= 6283.1853;
-                    if (dw.travel[shape]) p = 0.5f - 0.5f * std::cos(static_cast<float>(s.moveT));
+                    if (dw.travel[shape]) p = p + (0.5f - 0.5f * std::cos(static_cast<float>(s.moveT)) - p) * s.moveAct;   // (still: where he is)
                     if (dw.twitch[shape]) {
-                        if (now >= s.twNext) { s.twWant = Rand(-0.14f, 0.14f); s.twNext = now + Rand(0.25f, 1.3f); }
+                        if (now >= s.twNext) { s.twWant = Rand(-0.14f, 0.14f) * (0.2f + 0.8f * s.moveAct); s.twNext = now + Rand(0.25f, 1.3f); }
                         s.tw += (s.twWant - s.tw) * std::min(1.0f, dt / 0.04f);   // a quick jump...
                         s.twWant *= std::max(0.0f, 1.0f - dt / 0.18f);             // ...that settles again
                         p = std::clamp(p + s.tw, 0.0f, 1.0f);
@@ -1749,7 +1773,7 @@ namespace {
                     auto headF = [&](int h) { return (head == kHook && deepOk && h == 5) ? 0.6f : 1.0f; };
                     const float NSf = static_cast<float>(NS);
                     float filled = std::clamp(p * NSf + s.rndH * 0.6f, 0.0f, NSf);
-                    if (wob > 0.0f) filled = std::clamp(filled + wob * std::sin(static_cast<float>(now) * 2.3f + static_cast<float>(act->GetFormID() % 7)), 0.0f, NSf);
+                    if (wob > 0.0f) filled = std::clamp(filled + wob * s.moveAct * std::sin(static_cast<float>(now) * 2.3f + static_cast<float>(act->GetFormID() % 7)), 0.0f, NSf);
                     // build-up, hold when full: once grown, the shaft stays as far as it got and only the head moves
                     const bool hold = dw.build[shape] && dw.holdFull && s.grow >= 1.0f && !test;
                     if (hold) s.fillHold = std::max(s.fillHold, filled); else s.fillHold = 0.0f;
@@ -2692,7 +2716,7 @@ namespace {
                 }
                 g_ps.rbQueued += static_cast<long>(later.size() - n);
             }
-            for (auto* a : nowList) g_morph->UpdateModelWeight(a, false);
+            for (auto* a : nowList) { g_morph->UpdateModelWeight(a, false); Live::AfterRebuild(a); }
             g_ps.rb += static_cast<long>(nowList.size());
         }
         tl.mark(Prof::Tail);
