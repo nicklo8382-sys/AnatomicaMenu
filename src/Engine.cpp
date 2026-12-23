@@ -869,6 +869,9 @@ namespace {
             double simAt = 0.0, flatAt = 0.0;                               // (the last step; the last time a shape showed)
         };
         std::unordered_map<RE::FormID, Act> g_act;
+        // 2.7.6k: buffers let go of (a rebuilt body's old pieces) are kept here and dropped in the main update, never in the
+        // drawing pass - the last hold on a body piece let go while the game was drawing could free it under the renderer
+        std::vector<Buf> g_grave;
         long g_writes = 0, g_rescans = 0, g_fallback = 0, g_smoothFrames = 0; double g_logAt = 0.0;
         // the drawing pass's queue (tiers 1 and 2)
         std::mutex g_qx;
@@ -1116,7 +1119,7 @@ namespace {
             auto* root = actor ? actor->Get3D(false) : nullptr;
             st.root = root;
             std::vector<Buf> keep;
-            if (!root) { st.bufs.clear(); st.ok = 0; return; }
+            if (!root) { for (auto& ob : st.bufs) if (ob.tri) g_grave.push_back(std::move(ob)); st.bufs.clear(); st.ok = 0; return; }
             std::vector<std::pair<std::uint32_t, const ShapeMorphs*>> bodies;
             std::map<std::string, std::string> found;   // 2.7.6e: each of his shapes with a BODYTRI - what became of it (the log)
             std::vector<std::pair<std::string, const ShapeMorphs*>> pieces;   // 2.7.6f: each piece with Anatomica's shapes in it
@@ -1214,6 +1217,7 @@ namespace {
                 }
             }
             const int was = st.ok;
+            for (auto& ob : st.bufs) if (ob.tri) g_grave.push_back(std::move(ob));   // 2.7.6k (dropped in the main update)
             st.bufs = std::move(keep);
             st.ok = st.bufs.empty() ? 0 : 1;
             if (was != st.ok) {
@@ -1288,6 +1292,10 @@ namespace {
         }
         // once a tick (main thread): every man whose shapes changed, or whose body RaceMenu rebuilt
         void Apply(double now) {
+            {   // 2.7.6k: the old pieces let go of since the last update - dropped here (the main update, not the drawing pass)
+                std::lock_guard lk(g_lx);
+                g_grave.clear();
+            }
             if (!On()) return;
             if (g_hud && now - g_drainAt.load() > 3.0) {   // the drawing pass stopped (no frames drawn with our pass for 3 s while the game runs)
                 std::lock_guard q(g_qx);
