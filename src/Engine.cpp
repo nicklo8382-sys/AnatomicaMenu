@@ -840,7 +840,7 @@ namespace {
             const std::uint32_t skinOff = static_cast<std::uint32_t>((raw >> 26) & 0x3C);
             if (skinOff + 12 > b.stride) return;
             auto& pp = sp->partitions[pi];
-            const std::uint32_t nb = si->skinData->bones;
+            const std::uint32_t nb = si->skinData->GetBoneCount();
             std::vector<char> butt(nb, 0), anus(nb, 0);
             bool anyButt = false;
             for (std::uint32_t k = 0; k < nb; ++k) {
@@ -1264,7 +1264,7 @@ namespace {
                     auto* sd = si ? si->skinData.get() : nullptr;
                     std::vector<RE::NiPoint3> want(D.idx.size(), RE::NiPoint3{});
                     if (!reach.empty() && sd && si->bones) {
-                        const std::uint32_t nb = sd->bones;
+                        const std::uint32_t nb = sd->GetBoneCount();
                         std::vector<RE::NiTransform> M(nb);
                         std::vector<char> ok(nb, 0);
                         auto mOf = [&](std::uint16_t k) -> const RE::NiTransform* {
@@ -1273,7 +1273,7 @@ namespace {
                                 auto* bo = si->bones[k];
                                 if (!bo) return nullptr;
                                 const RE::NiTransform& W = (si->boneWorldTransforms && si->boneWorldTransforms[k]) ? *si->boneWorldTransforms[k] : bo->world;
-                                M[k] = W * sd->boneData[k].skinToBone; ok[k] = 1;
+                                M[k] = W * sd->GetBoneDataSkinToBone(k); ok[k] = 1;
                             }
                             return &M[k];
                         };
