@@ -714,6 +714,9 @@ namespace {
             const ShapeMorphs* m = nullptr; bool written = false;
             const ShapeMorphs* topoFor = nullptr; Topo t;                 // 2.7.6
             std::uint32_t nOff = 0, tOff = 0; bool hasN = false, hasT = false;   // the normal / tangent bytes (lighting)
+            // 2.7.6j: what was last sent (only what changed since is sent again), and the shapes its lighting was worked out for
+            mutable std::vector<std::uint8_t> last; mutable int sinceFull = 0;
+            mutable std::vector<std::pair<std::string, float>> litW; mutable bool litOk = false;
         };
         RE::NiPoint3 PosAt(const std::uint8_t* p, bool full) {
             if (full) { float f[3]; std::memcpy(f, p, 12); return { f[0], f[1], f[2] }; }
@@ -813,6 +816,19 @@ namespace {
                 }
             }
         }
+        bool Near(const Tot& a, const Tot& b, float eps);   // (below)
+        // 2.7.6j: the lighting of the last frame sent, put back as it was (the shapes barely changed since it was worked out)
+        void ReuseLight(const Buf& b, std::vector<std::uint8_t>& v) {
+            for (auto vi : b.t.vn) {
+                const std::size_t o = static_cast<std::size_t>(vi - b.t.lo) * b.stride;
+                if (o + b.stride > v.size() || o + b.stride > b.last.size()) continue;
+                std::memcpy(v.data() + o + b.nOff, b.last.data() + o + b.nOff, 4);
+                if (b.hasT) {
+                    std::memcpy(v.data() + o + b.tOff, b.last.data() + o + b.tOff, 4);
+                    if (b.full) std::memcpy(v.data() + o + 12, b.last.data() + o + 12, 4); else std::memcpy(v.data() + o + 6, b.last.data() + o + 6, 2);
+                }
+            }
+        }
         // the base with the shapes on it - 2.7.6: only the range the shapes touch ([t.lo, t.hi)), its lighting turned too
         std::vector<std::uint8_t> Build(const Buf& b, const Tot& tot) {
             const auto& T = b.t;
@@ -829,7 +845,11 @@ namespace {
                     else { std::uint16_t h[3]; std::memcpy(h, p, 6); for (int k = 0; k < 3; ++k) h[k] = F2Half(Half2F(h[k]) + (&m.d[i].x)[k] * t); std::memcpy(p, h, 6); }
                 }
             }
-            if (g_perf.liveNormals && b.hasN && !T.vn.empty()) Relight(b, v);
+            if (g_perf.liveNormals && b.hasN && !T.vn.empty()) {
+                // 2.7.6j: worked out again only once the shapes have moved on a little (most frames of a slow stroke reuse it)
+                if (b.litOk && b.last.size() == v.size() && Near(tot, b.litW, 0.02f)) ReuseLight(b, v);
+                else { Relight(b, v); b.litW = tot; b.litOk = true; }
+            }
             return v;
         }
         struct Act {
@@ -905,7 +925,18 @@ namespace {
             auto& e = g_queue[b.vb];
             if (!e.data.empty() && e.off == off && e.data.size() == data.size()) {   // (the same stretch waiting: replaced)
                 e.data = std::move(data); e.hold = b.hold;
-                if (!runs || runs->empty()) e.runs.clear(); else if (!e.runs.empty()) e.runs = *runs;
+                if (!runs || runs->empty()) e.runs.clear();
+                else if (!e.runs.empty()) {   // 2.7.6j: both lots of changes sent (the waiting one was never uploaded)
+                    std::vector<std::pair<std::uint32_t, std::uint32_t>> all = e.runs;
+                    all.insert(all.end(), runs->begin(), runs->end());
+                    std::sort(all.begin(), all.end());
+                    std::vector<std::pair<std::uint32_t, std::uint32_t>> m;
+                    for (auto& [st, ln] : all) {
+                        if (!m.empty() && st <= m.back().first + m.back().second) m.back().second = std::max(m.back().first + m.back().second, st + ln) - m.back().first;
+                        else m.emplace_back(st, ln);
+                    }
+                    e.runs.swap(m);
+                }
                 return;
             }
             if (!e.data.empty() && (e.off != off || e.data.size() != data.size())) {   // (a different range waiting: the two joined)
@@ -922,7 +953,33 @@ namespace {
             e.off = off;
             if (runs) e.runs = *runs; else e.runs.clear();
         }
-        void QueueBuilt(const Buf& b, const Tot& w) { Queue(b, Build(b, w), b.t.lo * b.stride, &b.t.runs); }
+        // 2.7.6j: only the vertices that changed since the last frame sent (a slow stroke moves a few hundred, not the whole
+        // belly) - once every 120 sends it all goes again, in case the game wrote the buffer in between
+        long g_deltaSaved = 0;
+        void QueueBuilt(const Buf& b, const Tot& w) {
+            auto v = Build(b, w);
+            if (v.empty()) return;
+            const std::uint32_t off = b.t.lo * b.stride;
+            if (b.last.size() == v.size() && ++b.sinceFull < 120) {
+                std::vector<std::pair<std::uint32_t, std::uint32_t>> runs;
+                const std::uint32_t st = b.stride, n = static_cast<std::uint32_t>(v.size() / st);
+                std::int64_t r0 = -1, rl = -1;
+                for (std::uint32_t i = 0; i < n; ++i) {
+                    if (std::memcmp(v.data() + static_cast<std::size_t>(i) * st, b.last.data() + static_cast<std::size_t>(i) * st, st) == 0) continue;
+                    if (r0 >= 0 && i - rl > 16) { runs.emplace_back(static_cast<std::uint32_t>(r0) * st, static_cast<std::uint32_t>(rl - r0 + 1) * st); r0 = -1; }
+                    if (r0 < 0) r0 = i;
+                    rl = i;
+                }
+                if (r0 >= 0) runs.emplace_back(static_cast<std::uint32_t>(r0) * st, static_cast<std::uint32_t>(rl - r0 + 1) * st);
+                if (runs.empty()) { ++g_deltaSaved; return; }   // (nothing changed: nothing sent)
+                b.last = v;
+                Queue(b, std::move(v), off, &runs);
+                return;
+            }
+            b.sinceFull = 0;
+            b.last = v;
+            Queue(b, std::move(v), off, &b.t.runs);
+        }
         Tot Lerp(const Tot& a, const Tot& b, float k) {
             std::unordered_map<std::string, std::pair<float, float>> m;
             for (auto& [n, v] : a) m[n].first = v;
@@ -1310,11 +1367,12 @@ namespace {
                     if (g_rescans)
                         logger::info("Anatomica live shapes: the body looked for again because - his 3D replaced {}, a skin part replaced {}, its vertex buffer replaced {}, the 3 s check {} ({} put straight back in the same frame)",
                                      g_whyRoot, g_whyPart, g_whyVb, g_whyAge, g_quickBack);
-                    if (g_skipFrames)
-                        logger::info("Anatomica live shapes: {} smoothed frames not written (barely changed, or over the rate cap)", g_skipFrames);
+                    if (g_skipFrames || g_deltaSaved)
+                        logger::info("Anatomica live shapes: {} smoothed frames not written (barely changed, or over the rate cap), {} sends with no vertex changed",
+                                     g_skipFrames, g_deltaSaved);
                 }
                 g_logAt = now; g_writes = 0; g_drawn = 0; g_drawUs = 0.0; g_bytes = 0.0; g_rescans = 0; g_fallback = 0; g_smoothFrames = 0;
-                g_whyRoot = g_whyPart = g_whyVb = g_whyAge = 0; g_quickBack = 0; g_skipFrames = 0;
+                g_whyRoot = g_whyPart = g_whyVb = g_whyAge = 0; g_quickBack = 0; g_skipFrames = 0; g_deltaSaved = 0;
             }
         }
         // 2.7.6i: right after Anatomica asks RaceMenu to rebuild a man (his shapes RaceMenu keeps: looseness, the lasting swell,
@@ -1388,6 +1446,7 @@ namespace {
             "forgetting men out of reach", "colour pass", "live shapes", "body rebuilds", "the timing line"};
         std::array<double, N> us{}, tick{}, most{};
         long ticks = 0, actors = 0, men = 0;
+        RE::FormID who = 0;   // (the man whose update is running)
         inline void Add(int s, double v) { us[s] += v; tick[s] += v; }
         struct Lap {
             bool on; std::chrono::steady_clock::time_point t; int cur;
@@ -1395,10 +1454,19 @@ namespace {
             void mark(int n) {
                 if (!on) return;
                 const auto x = std::chrono::steady_clock::now();
-                Add(cur, std::chrono::duration<double, std::micro>(x - t).count());
+                Slow(cur, Add2(cur, std::chrono::duration<double, std::micro>(x - t).count()));
                 t = x; cur = n;
             }
-            ~Lap() { if (on) Add(cur, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t).count()); }
+            static double Add2(int s, double v) { Add(s, v); return v; }
+            static void Slow(int s, double v) {   // 2.7.6j: one part taking over 10 ms in one update - named in the log (who, which part)
+                static double toldAt = -100.0;
+                if (v < 10000.0 || Now() - toldAt < 10.0) return;
+                toldAt = Now();
+                const auto* a = RE::TESForm::LookupByID<RE::Actor>(who);
+                logger::info("Anatomica timing: one slow part - {} took {:.1f} ms in one update ({})", kName[s], v / 1000.0,
+                             a ? std::format("{} {:08X}", a->GetName(), who) : std::string("-"));
+            }
+            ~Lap() { if (on) Slow(cur, Add2(cur, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t).count())); }
         };
         void EndTick(std::size_t nAll) {
             if (!g_perf.profile) return;
@@ -1428,6 +1496,7 @@ namespace {
     }
 
     void Process(RE::Actor* act, St& s, float dt, double now, const std::vector<RE::Actor*>& others, RE::Actor* player) {
+        Prof::who = act ? act->GetFormID() : 0;
         Prof::Lap lap(Prof::Start);
         if (!s.init) {   // pick up where a save left him
             s.init = true;
@@ -1456,7 +1525,13 @@ namespace {
         RE::Actor* atMan = nullptr;   // the man whose tip is at his entrance
         bool atEntrance = false;   // his tip is right at the hole (an almost-full pull-out): no left-over gape yet
         float nearest = 1e9f;
-        if (c.ok)
+        // 2.7.6j: the man who was in him last update looked at first - still in him, the rest are not looked at
+        if (c.ok && s.lastP)
+            if (auto* lp = RE::TESForm::LookupByID<RE::Actor>(s.lastP); lp && lp != act && lp->Is3DLoaded() && !Align::SchlongOff(s.lastP) &&
+                std::find(others.begin(), others.end(), lp) != others.end() && act->GetPosition().GetDistance(lp->GetPosition()) <= 90.0f &&
+                Inside(c, lp, rad) == 2)
+                partner = lp;
+        if (c.ok && !partner)
             for (auto* o : others) {
                 if (o == act) continue;
                 if (Align::SchlongOff(o->GetFormID())) continue;   // 2.5x: a bottom whose schlong is switched off doesn't count as in him
@@ -2639,6 +2714,7 @@ namespace {
                 tl.mark(Prof::Proc);
                 if (g_perf.profile) ++Prof::men;
                 Process(a, s, step, now, all, player);
+                Prof::who = 0;
                 tl.mark(Prof::Men);
             }
         }

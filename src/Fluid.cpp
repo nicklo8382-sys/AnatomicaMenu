@@ -3021,7 +3021,7 @@ namespace Fluid {
         if (!geo) return -1.0f;
         Girth& G = g_girth[giver->GetFormID()];
         const double now = Now();
-        if (G.s.geo.get() != geo || now - G.readAt > 8.0) {
+        if (G.s.geo.get() != geo || now - G.readAt > 30.0) {   // (2.7.6j: 30 s - read again sooner only when his schlong mesh changes)
             ReadGirth(G, geo, most);
             G.readAt = now;
         }
@@ -3070,7 +3070,7 @@ namespace Fluid {
         if (!geo) return out;
         Girth& G = g_girth[giver->GetFormID()];
         const double now = Now();
-        if (G.s.geo.get() != geo || now - G.readAt > 8.0) {
+        if (G.s.geo.get() != geo || now - G.readAt > 30.0) {   // (2.7.6j: 30 s - read again sooner only when his schlong mesh changes)
             ReadGirth(G, geo, most);
             G.readAt = now;
         }
@@ -3268,7 +3268,7 @@ namespace Fluid {
         if (!geo) return 0;
         Girth& G = g_girth[giver->GetFormID()];
         const double now = Now();
-        if (G.s.geo.get() != geo || now - G.readAt > 8.0) {
+        if (G.s.geo.get() != geo || now - G.readAt > 30.0) {   // (2.7.6j: 30 s - read again sooner only when his schlong mesh changes)
             ReadGirth(G, geo, most);
             G.readAt = now;
         }
@@ -3410,7 +3410,7 @@ namespace Fluid {
         if (!geo) return out;
         Girth& G = g_girth[giver->GetFormID()];
         const double now = Now();
-        if (G.s.geo.get() != geo || now - G.readAt > 8.0) {
+        if (G.s.geo.get() != geo || now - G.readAt > 30.0) {   // (2.7.6j: 30 s - read again sooner only when his schlong mesh changes)
             ReadGirth(G, geo, most);
             G.readAt = now;
         }
