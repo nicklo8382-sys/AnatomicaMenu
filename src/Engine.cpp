@@ -443,20 +443,17 @@ namespace {
         }
     }
 
-    namespace Live { void Posed(RE::Actor* a); }
     // the game's own call that poses an actor each frame: ours runs right after it
     struct AnimHook {
         static void Char(RE::Character* a, float dt) {
             g_charAnim(a, dt);
             if (a && g_guideN.load(std::memory_order_relaxed) > 0) SteerNow(a, dt);
             if (a && Wink::AnyDirect()) Wink::OnPosed(a);   // 2.7.4: the rim bones, on top of this frame's pose
-            Live::Posed(a);   // 2.7.7b
         }
         static void Player(RE::PlayerCharacter* a, float dt) {
             g_playerAnim(a, dt);
             if (a && g_guideN.load(std::memory_order_relaxed) > 0) SteerNow(a, dt);
             if (a && Wink::AnyDirect()) Wink::OnPosed(a);   // 2.7.4
-            Live::Posed(a);   // 2.7.7b
         }
         static inline REL::Relocation<decltype(Char)> g_charAnim;
         static inline REL::Relocation<decltype(Player)> g_playerAnim;
@@ -727,7 +724,7 @@ namespace {
             // pressed in (in the buffer's own space, before skinning)
             struct Dent {
                 std::vector<std::uint32_t> idx; std::vector<std::array<std::uint16_t, 4>> bone; std::vector<std::array<float, 4>> w;
-                std::vector<RE::NiPoint3> p, d; std::vector<float> k; bool any = false; int ver = 0;   // (k: how much it may be pressed - none at the hole's rim)
+                std::vector<RE::NiPoint3> p, d, n; std::vector<float> k; bool any = false; int ver = 0;   // (2.7.7d: n - its skin's outward direction, bind space)   // (k: how much it may be pressed - none at the hole's rim)
             };
             mutable Dent dent; mutable int litDent = -1; bool dentTried = false;
         };
@@ -899,6 +896,27 @@ namespace {
                 b.dent.p.push_back(PosAt(b.base.data() + static_cast<std::size_t>(i) * b.stride, b.full));
             }
             b.dent.d.assign(b.dent.idx.size(), RE::NiPoint3{});
+            // 2.7.7d: each one's skin direction (the body has no normals of its own: from its triangles, area-weighted)
+            {
+                std::unordered_map<std::uint32_t, std::size_t> at;
+                for (std::size_t q = 0; q < b.dent.idx.size(); ++q) at[b.dent.idx[q]] = q;
+                std::vector<RE::NiPoint3> nn(b.dent.idx.size(), RE::NiPoint3{});
+                for (std::uint32_t t = 0; t + 2 < ni; t += 3) {
+                    const std::uint32_t a = ix[t], c = ix[t + 1], d = ix[t + 2];
+                    if (a >= b.n || c >= b.n || d >= b.n) continue;
+                    const auto fa = at.find(a), fc = at.find(c), fd = at.find(d);
+                    if (fa == at.end() && fc == at.end() && fd == at.end()) continue;
+                    const RE::NiPoint3 pa = PosAt(b.base.data() + static_cast<std::size_t>(a) * b.stride, b.full);
+                    const RE::NiPoint3 pc = PosAt(b.base.data() + static_cast<std::size_t>(c) * b.stride, b.full);
+                    const RE::NiPoint3 pd = PosAt(b.base.data() + static_cast<std::size_t>(d) * b.stride, b.full);
+                    const RE::NiPoint3 fn = (pc - pa).Cross(pd - pa);
+                    if (fa != at.end()) nn[fa->second] += fn;
+                    if (fc != at.end()) nn[fc->second] += fn;
+                    if (fd != at.end()) nn[fd->second] += fn;
+                }
+                for (auto& v : nn) { const float l = v.Length(); v = l > 1e-8f ? v * (1.0f / l) : RE::NiPoint3{}; }
+                b.dent.n = std::move(nn);
+            }
         }
         bool Near(const Tot& a, const Tot& b, float eps);   // (below)
         // 2.7.6j: the lighting of the last frame sent, put back as it was (the shapes barely changed since it was worked out)
@@ -1257,9 +1275,12 @@ namespace {
                     }
                 }
                 bool any = false;
+                RE::NiPoint3 pelvisW{};
+                if (a) { auto& me = BallsOf(a, now); if (me.pelvis) pelvisW = me.pelvis->world.translate; }
                 for (auto& b : st.bufs) {
                     auto& D = b.dent;
                     if (D.idx.empty() || (!D.any && reach.empty())) continue;
+                    if (D.n.size() != D.idx.size()) continue;
                     auto* si = b.geo ? b.geo->GetGeometryRuntimeData().skinInstance.get() : nullptr;
                     auto* sd = si ? si->skinData.get() : nullptr;
                     std::vector<RE::NiPoint3> want(D.idx.size(), RE::NiPoint3{});
@@ -1289,18 +1310,25 @@ namespace {
                                 wt += D.w[q][k];
                             }
                             if (wt < 0.5f) continue;
-                            RE::NiPoint3 push{};
+                            // 2.7.7d: pressed IN, along his skin - a finger the animation sinks under his skin was a ball whose centre
+                            // lay below it, and the skin over it was pushed away from that centre: outward, over the finger (no dent)
+                            RE::NiPoint3 nw = A * D.n[q];
+                            { const float nl = nw.Length(); if (nl < 1e-6f) continue; nw = nw * (1.0f / nl); }
+                            if (nw.Dot(x - pelvisW) < 0.0f) nw = nw * -1.0f;   // (outward: away from his middle)
+                            float depth = 0.0f;
                             for (auto& [c, r] : reach) {
-                                const RE::NiPoint3 dv = x - c;
-                                const float d = dv.Length();
-                                if (d >= r + soft || d < 1e-4f) continue;
-                                float amt = d < r ? r - d : 0.0f;
-                                if (soft > 0.0f) amt += 0.25f * soft * ss(1.0f - (d - r) / soft);
-                                push += dv * (amt / d);
+                                const RE::NiPoint3 cv = c - x;
+                                const float h = cv.Dot(nw);                     // the ball's centre above his skin (below: < 0)
+                                const RE::NiPoint3 lat = cv - nw * h;
+                                const float l = lat.Length();
+                                if (l >= r + soft || h > r + 0.05f) continue;
+                                float dd = 0.0f;
+                                if (l < r) dd = std::max(0.0f, std::sqrt(r * r - l * l) - h);   // (down to the ball's underside)
+                                else if (soft > 0.0f) dd = 0.35f * std::max(0.0f, r - h) * ss(1.0f - (l - r) / soft);   // (the skin round it drawn in)
+                                depth = std::max(depth, dd);
                             }
-                            const float pl = push.Length();
-                            if (pl < 1e-4f) continue;
-                            if (pl > mx) push = push * (mx / pl);
+                            if (depth < 1e-4f) continue;
+                            RE::NiPoint3 push = nw * -std::min(depth, mx);
                             RE::NiMatrix3 Ai;
                             if (!Inv3(A, Ai)) continue;
                             want[q] = Ai * push * D.k[q];
@@ -1358,21 +1386,28 @@ namespace {
         // is written from no other)
         std::atomic<std::thread::id> g_drawTid{};
         std::atomic<long> g_early{0}, g_offThread{0};
-        void Posed(RE::Actor* a) {
-            if (!a || !g_hud || g_failed) return;
+        // 2.7.7d: the pose update runs on other threads (the log: never on the drawing one), so instead a task is queued at the
+        // end of each drawing pass: it runs in the next frame's task pass - after the rebuilds other mods queued during this
+        // frame (RaceMenu rebuilds in that same queue, in order) and before anything is drawn - and puts a rebuilt body's
+        // shapes straight back
+        void Early() {
+            if (!g_hud || g_failed) return;
             if (std::this_thread::get_id() != g_drawTid.load(std::memory_order_relaxed)) { ++g_offThread; return; }
             std::unique_lock lk(g_lx, std::try_to_lock);
             if (!lk.owns_lock()) return;
-            auto it = g_act.find(a->GetFormID());
-            if (it == g_act.end()) return;
-            auto& st = it->second;
-            if (st.ok != 1 || st.bufs.empty() || Flat(st) || !a->Is3DLoaded() || Valid(st, a, false)) return;
-            Scan(a, st, Now());
-            if (st.ok != 1) return;
-            for (auto& b : st.bufs) { QueueBuilt(b, st.shown); b.written = true; }
-            ++g_early;
-            if (void* ctx = Context())
-                if (const int f = Flush(ctx)) Fail(std::format("the graphics driver refused a write ({} faults caught)", f));
+            bool any = false;
+            for (auto& [id, st] : g_act) {
+                if (st.ok != 1 || st.bufs.empty() || Flat(st)) continue;
+                auto* a = RE::TESForm::LookupByID<RE::Actor>(id);
+                if (!a || !a->Is3DLoaded() || Valid(st, a, false)) continue;
+                Scan(a, st, Now());
+                if (st.ok != 1) continue;
+                for (auto& b : st.bufs) { QueueBuilt(b, st.shown); b.written = true; }
+                ++g_early; any = true;
+            }
+            if (any)
+                if (void* ctx = Context())
+                    if (const int f = Flush(ctx)) Fail(std::format("the graphics driver refused a write ({} faults caught)", f));
         }
         void __stdcall Drain() {
             const double now = Now();
@@ -1404,6 +1439,7 @@ namespace {
             { std::lock_guard l(g_wm); g_wake = true; }
             g_wcv.notify_one();
             if (faults) Fail(std::format("the graphics driver refused a write ({} faults caught in one frame)", faults));
+            if (auto* ti = SKSE::GetTaskInterface()) ti->AddTask([] { Early(); });   // 2.7.7d
         }
         // his body's shapes with Anatomica's morphs in their BODYTRI, every copy drawn over them (RaceMenu's overlays, PPA's
         // fluid, the sheen - the same vertices), and each distinct vertex buffer they draw from (each skin partition has its own)
@@ -1526,8 +1562,21 @@ namespace {
         // 2.7.7b: his body's .tri files read ahead on a thread of their own as soon as he is looked after - read when his first
         // shape was set, at the start of a scene, they held the game up ~30 ms
         std::unordered_set<RE::FormID> g_warmed;
+        std::unordered_set<RE::FormID> g_prescanned;
+        long g_prescans = 0;
         void Warm(RE::Actor* a) {
-            if (!a || !g_perf.live || g_failed || g_warmed.contains(a->GetFormID())) return;
+            if (!a || !g_perf.live || g_failed) return;
+            if (g_warmed.contains(a->GetFormID())) {   // 2.7.7d: and his body found ahead too, once its files are read (that took ~30 ms too)
+                if (g_prescanned.contains(a->GetFormID()) || !On()) return;
+                std::unique_lock tl(g_tm, std::try_to_lock);
+                if (!tl.owns_lock()) return;   // (still being read)
+                tl.unlock();
+                g_prescanned.insert(a->GetFormID());
+                std::lock_guard lk(g_lx);
+                auto& st = g_act[a->GetFormID()];
+                if (st.ok == -1 && a->Get3D(false)) { Scan(a, st, Now()); ++g_prescans; }
+                return;
+            }
             auto* root = a->Get3D(false);
             if (!root) return;
             g_warmed.insert(a->GetFormID());
@@ -1689,11 +1738,11 @@ namespace {
                     if (g_rescans)
                         logger::info("Anatomica live shapes: the body looked for again because - his 3D replaced {}, a skin part replaced {}, its vertex buffer replaced {}, the 3 s check {} ({} put straight back in the same frame)",
                                      g_whyRoot, g_whyPart, g_whyVb, g_whyAge, g_quickBack);
-                    if (!g_whyNames.empty() || g_early || g_offThread) {   // 2.7.7b
+                    if (!g_whyNames.empty() || g_early || g_offThread || g_prescans) {   // 2.7.7b
                         std::string nm;
                         for (auto& [n, c] : g_whyNames) nm += std::format("{}{} x{}", nm.empty() ? "" : ", ", n, c);
-                        logger::info("Anatomica live shapes: pieces replaced - {} | put back before he was drawn: {} (his pose updated off the drawing thread {} times)",
-                                     nm.empty() ? "none" : nm, g_early.load(), g_offThread.load());
+                        logger::info("Anatomica live shapes: pieces replaced - {} | put back before he was drawn: {} (the early check ran off the drawing thread {} times) | bodies found ahead of their first shape: {}",
+                                     nm.empty() ? "none" : nm, g_early.load(), g_offThread.load(), g_prescans);
                     }
                     if (g_skipFrames || g_deltaSaved)
                         logger::info("Anatomica live shapes: {} smoothed frames not written (barely changed, or over the rate cap), {} sends with no vertex changed",
@@ -1706,7 +1755,7 @@ namespace {
                                      g_deltaB / 1048576.0, g_vChanged, g_vKept, g_fullB / 1048576.0, g_fullN);
                 }
                 g_logAt = now; g_writes = 0; g_drawn = 0; g_drawUs = 0.0; g_bytes = 0.0; g_rescans = 0; g_fallback = 0; g_smoothFrames = 0;
-                g_whyRoot = g_whyPart = g_whyVb = g_whyAge = 0; g_quickBack = 0; g_whyNames.clear(); g_early = 0; g_offThread = 0; g_skipFrames = 0; g_deltaSaved = 0;
+                g_whyRoot = g_whyPart = g_whyVb = g_whyAge = 0; g_quickBack = 0; g_whyNames.clear(); g_early = 0; g_offThread = 0; g_prescans = 0; g_skipFrames = 0; g_deltaSaved = 0;
                 g_vChanged = g_vKept = 0; g_deltaB = g_fullB = 0.0; g_fullN = 0;
                 g_dentFrames = 0; g_dentVerts = 0; g_dentDeep = 0.0f; g_dentUs = 0.0;
             }
