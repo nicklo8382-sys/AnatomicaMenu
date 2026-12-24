@@ -1397,12 +1397,16 @@ namespace {
                             { const float nl = nw.Length(); if (nl < 1e-6f) continue; nw = nw * (1.0f / nl); }
                             if (nw.Dot(x - pelvisW) < 0.0f) nw = nw * -1.0f;   // (outward: away from his middle)
                             float depth = 0.0f;
+                            // 2.7.7j: a ball deeper under this vertex's skin than any hand could be pressed or lifted is on the far
+                            // side of him (its line through his body passes the hand): not this skin's (the log had hands "sunk in"
+                            // 49 units - his other cheek's skin - and the lift was pulled every way at once)
+                            const float deepest = mx + (g_perf.handLift ? std::clamp(g_perf.handLiftMax, 0.0f, 10.0f) : 0.0f) + 2.0f;
                             for (auto& RBk : reach) {
                                 const RE::NiPoint3& c = RBk.c; const float r = RBk.r;
                                 if (g_perf.handLift) {   // 2.7.7f: how far past the dent the animation had this ball (lifts its hand)
                                     const RE::NiPoint3 ca = RBk.ca - x;
                                     const float ha = ca.Dot(nw), la = (ca - nw * ha).Length();
-                                    if (la < r) {
+                                    if (la < r && ha > -(deepest + r)) {
                                         const float need = std::sqrt(r * r - la * la) - ha;
                                         if (need > 0.0f) { auto& os2 = g_ownerStat[RBk.who]; ++os2.touching; os2.need = std::max(os2.need, need); }
                                         if (need > mx) { auto& lx = liftNeed[{RBk.who, RBk.side}]; if (need - mx > lx.first) lx.first = need - mx; lx.second += nw * (need - mx); }
@@ -1412,7 +1416,7 @@ namespace {
                                 const float h = cv.Dot(nw);                     // the ball's centre above his skin (below: < 0)
                                 const RE::NiPoint3 lat = cv - nw * h;
                                 const float l = lat.Length();
-                                if (l >= r + soft || h > r + 0.05f) continue;
+                                if (l >= r + soft || h > r + 0.05f || h < -(deepest + r)) continue;
                                 float dd = 0.0f;
                                 if (l < r) dd = std::max(0.0f, std::sqrt(r * r - l * l) - h);   // (down to the ball's underside)
                                 else if (soft > 0.0f) dd = 0.35f * std::max(0.0f, r - h) * ss(1.0f - (l - r) / soft);   // (the skin round it drawn in)
