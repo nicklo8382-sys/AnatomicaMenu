@@ -697,7 +697,7 @@ namespace {
             if (key == "AnatomicaLoose") return false;
             // 2.7.5b: and the puffy ring styles while he is taken (its "AnatomicaDuring" key only - the lasting swell after sex is
             // kept with the save by RaceMenu)
-            if (key == "AnatomicaDuring" && (n == "Anatomica Ring" || n == "Anatomica Donut" || n == "Anatomica Rosebud" || n == "Anatomica Lips" || n == "Anatomica Pucker"))
+            if ((key == "AnatomicaDuring" || key == "AnatomicaSwell") && (n == "Anatomica Ring" || n == "Anatomica Donut" || n == "Anatomica Rosebud" || n == "Anatomica Lips" || n == "Anatomica Pucker"))
                 return true;
             return n.starts_with("Anatomica Bulge") || n == "Anatomica Pout" || n == "Anatomica Canal" || n == "Anatomica Gape";
         }
@@ -1255,14 +1255,14 @@ namespace {
             RE::NiPointer<RE::NiAVObject> n2{}; float t = 0.0f;   // 2.7.7m: (a point along or past two bones - his palm, a fingertip)
             RE::NiPoint3 Pos() const { const RE::NiPoint3 a = n->world.translate; return n2 ? a + (n2->world.translate - a) * t : a; }
         };
-        struct Balls { const void* root = nullptr; double at = -100.0; std::vector<Ball> b; RE::NiPointer<RE::NiAVObject> pelvis, hand[2]; };
+        struct Balls { const void* root = nullptr; double at = -100.0; std::vector<Ball> b; RE::NiPointer<RE::NiAVObject> pelvis, hand[2], arm[2]; };   // (2.7.7o: arm - his forearm, the bone the lift moves)
         std::unordered_map<RE::FormID, Balls> g_balls;
         long g_dentFrames = 0, g_dentVerts = 0; float g_dentDeep = 0.0f; double g_dentUs = 0.0;
         Balls& BallsOf(RE::Actor* a, double now) {
             auto& h = g_balls[a->GetFormID()];
             auto* root = a->Get3D(false);
             if (h.root != root || now - h.at > 5.0) {
-                h.root = root; h.at = now; h.b.clear(); h.pelvis.reset();
+                h.root = root; h.at = now; h.b.clear(); h.pelvis.reset(); h.arm[0].reset(); h.arm[1].reset();
                 if (root) {
                     static const char* kHand[2] = {"NPC L Hand [LHnd]", "NPC R Hand [RHnd]"};
                     static const char* kS[2] = {"L", "R"};
@@ -1280,6 +1280,15 @@ namespace {
                                 }
                         for (int f = 0; f <= 4; ++f)
                             if (fj[f][1] && fj[f][2]) h.b.push_back({RE::NiPointer<RE::NiAVObject>(fj[f][1]), 0.45f, sd, RE::NiPointer<RE::NiAVObject>(fj[f][2]), 1.9f});
+                        // 2.7.7o: his wrist and the end of his forearm (a palm laid flat on skin sinks at the wrist first), and the forearm
+                        // itself as what the lift moves - moving the hand alone bent it at the wrist and the heel of the hand stayed in
+                        static const char* kArm[2] = {"NPC L Forearm [LLar]", "NPC R Forearm [RLar]"};
+                        static const char* kTw[2] = {"NPC L ForearmTwist2 [LLt2]", "NPC R ForearmTwist2 [RLt2]"};
+                        if (auto* fa = root->GetObjectByName(RE::BSFixedString(kArm[sd]))) h.arm[sd] = RE::NiPointer<RE::NiAVObject>(fa);
+                        if (auto* tw = root->GetObjectByName(RE::BSFixedString(kTw[sd])); tw && h.hand[sd]) {
+                            h.b.push_back({RE::NiPointer<RE::NiAVObject>(tw), 1.5f, sd});
+                            h.b.push_back({h.hand[sd], 1.5f, sd, RE::NiPointer<RE::NiAVObject>(tw), 0.5f});
+                        }
                         if (h.hand[sd] && fj[2][0]) {
                             h.b.push_back({h.hand[sd], 1.5f, sd, RE::NiPointer<RE::NiAVObject>(fj[2][0]), 0.35f});
                             h.b.push_back({h.hand[sd], 1.4f, sd, RE::NiPointer<RE::NiAVObject>(fj[2][0]), 0.7f});
@@ -1468,7 +1477,10 @@ namespace {
                                     if (la < r && ha > -(deepest + r)) {
                                         const float need = std::sqrt(r * r - la * la) - ha;
                                         if (need > 0.0f) { auto& os2 = g_ownerStat[RBk.who]; ++os2.touching; os2.need = std::max(os2.need, need); }
-                                        if (need > mx) { auto& lx = liftNeed[{RBk.who, RBk.side}]; if (need - mx > lx.first) lx.first = need - mx; lx.second += nw * (need - mx); }
+                                        // 2.7.7o: lifted from half the dent's depth (it took the whole dent first, and a hand put 3 deep was
+                                        // lifted 0.2 - the dent can't hide the hand's own outline: the rest of it showed carved into him)
+                                        const float from = 0.5f * mx;
+                                        if (need > from) { auto& lx = liftNeed[{RBk.who, RBk.side}]; if (need - from > lx.first) lx.first = need - from; lx.second += nw * (need - from); }
                                     }
                                 }
                                 const RE::NiPoint3 cv = c - x;
@@ -1517,7 +1529,7 @@ namespace {
                 std::lock_guard l(g_liftx);
                 for (auto& [k, v] : liftNeed) {
                     auto& L = g_lift[k.first];
-                    if (!L.hand[k.second]) if (auto* o = RE::TESForm::LookupByID<RE::Actor>(k.first)) L.hand[k.second] = BallsOf(o, now).hand[k.second];
+                    if (!L.hand[k.second]) if (auto* o = RE::TESForm::LookupByID<RE::Actor>(k.first)) { auto& bb = BallsOf(o, now); L.hand[k.second] = bb.arm[k.second] ? bb.arm[k.second] : bb.hand[k.second]; }   // (2.7.7o: his forearm, if found)
                 }
                 for (auto it = g_lift.begin(); it != g_lift.end();) {
                     auto& L = it->second;
@@ -1920,6 +1932,7 @@ namespace {
                     RE::BSVisit::TraverseScenegraphGeometries(r, [&](RE::BSGeometry* geo) {
                         const char* nm = geo->name.c_str();
                         std::string k = (nm && *nm) ? nm : "(no name)";
+                        if (k.starts_with("Strand") || k.starts_with("GlintShape")) return RE::BSVisit::BSVisitControl::kContinue;   // 2.7.7n: (OStrands' pooled pieces - hung on and off, not rebuilt)
                         if (int c = seen[k]++; c) k += std::format(" #{}", c + 1);
                         auto* si = geo->GetGeometryRuntimeData().skinInstance.get();
                         auto* sp = si ? si->skinPartition.get() : nullptr;
@@ -2115,7 +2128,7 @@ namespace {
                     st.bufs.clear(); st.ok = -1; st.root = nullptr; st.dirty = true;
                     ++it; continue;
                 }
-                if (st.needRb) { g_morph->UpdateModelWeight(actor, false); st.needRb = false; }
+                if (st.needRb) { if (actor->IsPlayerRef()) Detect::Add("Anatomica rebuilt him", "live shapes handed back"); g_morph->UpdateModelWeight(actor, false); st.needRb = false; }
                 if (st.ok == -1) Scan(actor, st, now);
                 if (st.ok != 1) { ++it; continue; }
                 Tot tot;
@@ -3113,8 +3126,9 @@ namespace {
         auto it = g_ringSwell.find(a->GetFormID());
         const float was = it == g_ringSwell.end() ? -1.0f : it->second;
         if (was >= 0.0f && std::abs(v - was) < 0.01f) return;   // (the first time each session it is always sent)
-        SetMorph(a, "Anatomica Ring", "AnatomicaSwell", v);
-        Rebuild(a, false);
+        // 2.7.7n: a live shape now (RaceMenu still keeps its value with the save) - it changed every ~9 s through a scene and each
+        // change rebuilt his whole body
+        if (!SetMorph(a, "Anatomica Ring", "AnatomicaSwell", v)) Rebuild(a, false);
         g_ringSwell[a->GetFormID()] = v;
     }
 
@@ -3719,7 +3733,11 @@ namespace Engine {
     void BodyMorph(RE::Actor* a, const char* name, const char* key, float v) { if (g_morph && a) g_morph->SetMorph(a, name, key, v); }
     float MorphSum(RE::Actor* a, const char* name) { return (g_morph && a) ? g_morph->GetBodyMorphs(a, name) : 0.0f; }
     void ClearMorphKey(RE::Actor* a, const char* key) { if (g_morph && a) g_morph->ClearBodyMorphKeys(a, key); }
-    void UpdateBody(RE::Actor* a) { if (g_morph && a) g_morph->UpdateModelWeight(a, false); }
+    void UpdateBody(RE::Actor* a) {
+        if (!g_morph || !a) return;
+        if (a->IsPlayerRef()) Live::Detect::Add("Anatomica rebuilt him", "another of its parts (UpdateBody)");   // 2.7.7n
+        g_morph->UpdateModelWeight(a, false);
+    }
     void CumOverlay(RE::Actor* a, int level, int col, float alpha) { CumOverlayOne(a, level, col, alpha); }
     // 2.6j: a Vampire Lord's thrall - a faint red glow over his skin (a RaceMenu body paint slot of its own; 0 = off)
     bool BondGlow(RE::Actor* a, float strength) {
@@ -3990,6 +4008,7 @@ namespace Engine {
         else SetMorph(a, "Anatomica Gape", "AnatomicaLoose", v);
         const float gt = RE::Calendar::GetSingleton() ? RE::Calendar::GetSingleton()->GetCurrentGameTime() : 0.0f;
         SetMorph(a, "AGLooseT", K, v > 0.0f ? gt : 0.0f);   // healing counts from now
+        if (a->IsPlayerRef()) Live::Detect::Add("Anatomica rebuilt him", "looseness set");   // 2.7.7n
         g_morph->UpdateModelWeight(a, false);
         return true;
     }
