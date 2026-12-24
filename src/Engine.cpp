@@ -1,5 +1,6 @@
 #include <unordered_set>
 #include <set>
+#include <deque>
 #include "SKSEMenuFramework.h"
 #include "Lang.h"
 #include "OStrandsLink.h"
@@ -849,7 +850,11 @@ namespace {
                 auto* bo = si->bones[k];
                 const char* nm = bo && bo->name.c_str() ? bo->name.c_str() : "";
                 if (!std::strcmp(nm, "NPC L Butt") || !std::strcmp(nm, "NPC R Butt")) { butt[k] = 1; anyButt = true; }
-                if (std::strstr(nm, "Anus")) anus[k] = 1;   // (the hole's rim: never pressed - it would part from the rim pieces)
+                // 2.7.7l: his hips, waist, lower back and thighs too - hands hold him there far more than on his butt, and with only
+                // his butt pressable a hand on his hip was never measured (no dent, no lift: the log had it "sunk in" 2.8 at most)
+                else if (std::strstr(nm, "Pelvis") || std::strstr(nm, "Spine [Spn0]") || std::strstr(nm, "Spine1") || std::strstr(nm, "Thigh"))
+                    butt[k] = 1;
+                if (std::strstr(nm, "Anus") || std::strstr(nm, "Genital") || std::strstr(nm, "Calf")) { anus[k] = 1; butt[k] = 0; }   // (the hole's rim: never pressed - it would part from the rim pieces)
             }
             if (!anyButt) return;
             // 2.7.7f: chosen from the whole shape, the same in every one of its buffers - chosen per buffer (only the triangles that
@@ -1315,6 +1320,7 @@ namespace {
         std::map<RE::FormID, OwnerStat> g_ownerStat;   // 2.7.7h: whose hands were near, and how deep the animation put them
         void SceneState(RE::FormID id, bool in) { std::lock_guard lk(g_lx); if (in) g_inScene.insert(id); else g_inScene.erase(id); }
         double g_dentAt = 0.0;
+        namespace Detect { void Tick(double now); }   // 2.7.7l (below)
         void Dents(double now) {   // (g_lx held)
             const float dt = static_cast<float>(std::clamp(now - g_dentAt, 0.0, 0.1));
             g_dentAt = now;
@@ -1348,7 +1354,7 @@ namespace {
                             RE::NiPoint3 ap[2]{};
                             { std::lock_guard l(g_liftx); if (auto it = g_lift.find(o->GetFormID()); it != g_lift.end()) { ap[0] = it->second.applied[0]; ap[1] = it->second.applied[1]; } }
                             for (auto& B : ob.b)
-                                if (B.n && B.n->world.translate.GetDistance(pv) < 32.0f) {
+                                if (B.n && B.n->world.translate.GetDistance(pv) < 48.0f) {   // (2.7.7l: 32 - his waist too)
                                     reach.push_back({B.n->world.translate, B.n->world.translate - ap[B.side], B.r, o->GetFormID(), B.side});
                                     ++os.balls;
                                 }
@@ -1379,7 +1385,27 @@ namespace {
                             }
                             return &M[k];
                         };
+                        // 2.7.7l: only the skin near a hand worked out fully - his whole hips and thighs are pressable now; each vertex
+                        // placed first by its strongest bone alone (one transform) and skipped when no ball is anywhere near it
+                        RE::NiPoint3 bl{ 1e30f, 1e30f, 1e30f }, bh{ -1e30f, -1e30f, -1e30f };
+                        {
+                            const float pad = mx + (g_perf.handLift ? std::clamp(g_perf.handLiftMax, 0.0f, 10.0f) : 0.0f) + soft + 6.0f;
+                            for (auto& RBk : reach)
+                                for (const RE::NiPoint3* c : { &RBk.c, &RBk.ca }) {
+                                    bl.x = std::min(bl.x, c->x - RBk.r - pad); bl.y = std::min(bl.y, c->y - RBk.r - pad); bl.z = std::min(bl.z, c->z - RBk.r - pad);
+                                    bh.x = std::max(bh.x, c->x + RBk.r + pad); bh.y = std::max(bh.y, c->y + RBk.r + pad); bh.z = std::max(bh.z, c->z + RBk.r + pad);
+                                }
+                        }
                         for (std::size_t q = 0; q < D.idx.size(); ++q) {
+                            {
+                                int kb = -1; float wb = 0.0f;
+                                for (int k = 0; k < 4; ++k) if (D.w[q][k] > wb) { wb = D.w[q][k]; kb = k; }
+                                if (kb < 0) continue;
+                                const auto* m0 = mOf(D.bone[q][kb]);
+                                if (!m0) continue;
+                                const RE::NiPoint3 x0 = *m0 * D.p[q];
+                                if (x0.x < bl.x || x0.y < bl.y || x0.z < bl.z || x0.x > bh.x || x0.y > bh.y || x0.z > bh.z) continue;
+                            }
                             RE::NiPoint3 x{}; RE::NiMatrix3 A; for (auto& row : A.entry) for (auto& e : row) e = 0.0f;
                             float wt = 0.0f;
                             for (int k = 0; k < 4; ++k) {
@@ -1554,6 +1580,7 @@ namespace {
                         ++g_quickBack;
                     }
                 if (lk.owns_lock()) Dents(now);   // 2.7.7
+                Detect::Tick(now);   // 2.7.7l
             }
             faults += Flush(ctx);
             g_drawUs += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
@@ -1643,8 +1670,34 @@ namespace {
                             }
                     }
                     b.m = m;
-                    if (g_perf.handPress && !b.dentTried) { MakeDent(b, si, sp, pi, raw); b.topoFor = nullptr; }   // 2.7.7
-                    if (b.topoFor != m) MakeTopo(b, sp);
+                    {   // 2.7.7k: a rebuilt body (new buffers, same mesh) takes what was worked out for the last one - worked out again
+                        // each time (the vertices written, the triangles round them, the pressable skin) it cost up to 16 ms a look, and
+                        // something rebuilds his body 20-30 times a minute
+                        struct TopoCache { Topo t; Buf::Dent dent; bool dentTried = false; };
+                        static std::unordered_map<std::string, TopoCache> cache;
+                        const std::string key = std::format("{}|{}|{}|{}|{}|{}", static_cast<const void*>(m), b.n, b.stride, pi, sp->numPartitions, g_perf.handPress ? 1 : 0);
+                        const bool fresh = !b.dentTried && b.topoFor != m;
+                        auto hit = fresh && !b.hasN ? cache.find(key) : cache.end();
+                        if (hit != cache.end()) {
+                            b.t = hit->second.t;
+                            b.dent = hit->second.dent;
+                            b.dent.p.resize(b.dent.idx.size());
+                            for (std::size_t q = 0; q < b.dent.idx.size(); ++q)
+                                b.dent.p[q] = b.dent.idx[q] < b.n ? PosAt(b.base.data() + static_cast<std::size_t>(b.dent.idx[q]) * b.stride, b.full) : RE::NiPoint3{};
+                            b.dent.d.assign(b.dent.idx.size(), RE::NiPoint3{});
+                            b.dent.any = false;
+                            b.dentTried = hit->second.dentTried;
+                            b.topoFor = m;
+                        } else {
+                            if (g_perf.handPress && !b.dentTried) { MakeDent(b, si, sp, pi, raw); b.topoFor = nullptr; }   // 2.7.7
+                            if (b.topoFor != m) MakeTopo(b, sp);
+                            if (fresh && !b.hasN) {
+                                if (cache.size() > 64) cache.clear();
+                                auto& e = cache[key];
+                                e.t = b.t; e.dent = b.dent; e.dent.d.clear(); e.dent.any = false; e.dentTried = b.dentTried;
+                            }
+                        }
+                    }
                     kept.insert(t);
                     keep.push_back(std::move(b));
                 }
@@ -1724,6 +1777,170 @@ namespace {
         // 2.7.7e: what keeps replacing his body's pieces (~20 times a minute, mostly not Anatomica) - every equip / unequip on a man
         // showing shapes is noted, and each replaced piece logged against the last one (OStim puts things on and off mid-scene:
         // a light, OCum's node, TNG's cover - each can make RaceMenu apply its overlays again)
+        // 2.7.7l: "Find what rebuilds his body" - for a minute everything that happens to the player is noted (things put on and
+        // off, his animation events, every mod event sent, spells and hits on him, every RaceMenu shape value that changes and
+        // under which key - the key names the mod - and every piece of his 3D replaced, added or taken away). Each time his body
+        // or its overlays are replaced, what happened in the second before is counted; at the end the log ranks what came before
+        // the replacements most often, against how often it happens anyway
+        namespace Detect {
+            std::mutex x;
+            bool on = false;
+            double startAt = 0.0, until = 0.0;
+            RE::FormID who = 0;
+            struct Ev { double at; std::string key; };
+            std::deque<Ev> recent;
+            struct Stat { long total = 0, before = 0; };
+            std::map<std::string, Stat> stats;
+            std::vector<double> pending;   // (replacements waiting for what came just after them too)
+            long repl = 0;
+            std::vector<std::string> detail;
+            std::map<std::string, float> morphs; double morphAt = 0.0; bool morphFirst = true;
+            std::map<std::string, std::pair<const void*, const void*>> geos; bool geoFirst = true; const void* root = nullptr;
+            std::string state = "";
+            void AddL(const std::string& key, double now) {   // (x held)
+                recent.push_back({ now, key });
+                ++stats[key].total;
+                while (!recent.empty() && now - recent.front().at > 4.0) recent.pop_front();
+            }
+            void Add(const std::string& kind, const std::string& what) {
+                std::lock_guard l(x);
+                if (on) AddL(kind + ": " + what, Now());
+            }
+            struct AG : RE::BSTEventSink<RE::BSAnimationGraphEvent> {
+                RE::BSEventNotifyControl ProcessEvent(const RE::BSAnimationGraphEvent* e, RE::BSTEventSource<RE::BSAnimationGraphEvent>*) override {
+                    if (e && e->tag.c_str()) Add("his animation event", e->tag.c_str());
+                    return RE::BSEventNotifyControl::kContinue;
+                }
+            } g_ag;
+            struct ME : RE::BSTEventSink<SKSE::ModCallbackEvent> {
+                RE::BSEventNotifyControl ProcessEvent(const SKSE::ModCallbackEvent* e, RE::BSTEventSource<SKSE::ModCallbackEvent>*) override {
+                    if (e && e->eventName.c_str()) Add("mod event", e->eventName.c_str());
+                    return RE::BSEventNotifyControl::kContinue;
+                }
+            } g_me;
+            struct MA : RE::BSTEventSink<RE::TESMagicEffectApplyEvent> {
+                RE::BSEventNotifyControl ProcessEvent(const RE::TESMagicEffectApplyEvent* e, RE::BSTEventSource<RE::TESMagicEffectApplyEvent>*) override {
+                    if (!e || !e->target || e->target->GetFormID() != who) return RE::BSEventNotifyControl::kContinue;
+                    auto* f = RE::TESForm::LookupByID(e->magicEffect);
+                    const char* nm = f ? f->GetName() : nullptr;
+                    Add("spell effect on him", (nm && *nm) ? std::string(nm) : std::format("{:08X}", e->magicEffect));
+                    return RE::BSEventNotifyControl::kContinue;
+                }
+            } g_ma;
+            struct HT : RE::BSTEventSink<RE::TESHitEvent> {
+                RE::BSEventNotifyControl ProcessEvent(const RE::TESHitEvent* e, RE::BSTEventSource<RE::TESHitEvent>*) override {
+                    if (e && e->target && e->target->GetFormID() == who) Add("hit on him", "");
+                    return RE::BSEventNotifyControl::kContinue;
+                }
+            } g_ht;
+            struct MV : SKEE::IBodyMorphInterface::MorphValueVisitor {
+                std::map<std::string, float>* out = nullptr;
+                void Visit(RE::TESObjectREFR*, const char* nm, const char* key, float v) override {
+                    if (out && nm && key) (*out)[std::string(key) + "\x1f" + nm] = v;
+                }
+            };
+            void Start() {
+                auto* pc = RE::PlayerCharacter::GetSingleton();
+                if (!pc || !pc->Is3DLoaded()) { state = "the player isn't loaded"; return; }
+                static bool sinks = false;
+                if (!sinks) {
+                    sinks = true;
+                    if (auto* src = SKSE::GetModCallbackEventSource()) src->AddEventSink(&g_me);
+                    if (auto* h = RE::ScriptEventSourceHolder::GetSingleton()) { h->AddEventSink<RE::TESMagicEffectApplyEvent>(&g_ma); h->AddEventSink<RE::TESHitEvent>(&g_ht); }
+                }
+                {
+                    std::lock_guard l(x);
+                    on = true; who = pc->GetFormID(); startAt = Now(); until = startAt + 60.0;
+                    recent.clear(); stats.clear(); pending.clear(); repl = 0; detail.clear();
+                    morphs.clear(); morphFirst = true; morphAt = 0.0; geos.clear(); geoFirst = true; root = nullptr;
+                    state = "recording - 60 s";
+                }
+                pc->AddAnimationGraphEventSink(&g_ag);
+                logger::info("Anatomica detect everything: recording the player for 60 s");
+            }
+            void Report() {   // (x held)
+                const double dur = std::max(1.0, Now() - startAt);
+                logger::info("Anatomica detect everything: report - {:.0f} s, his body or its overlays replaced {} times ({:.1f} a minute)", dur, repl, repl * 60.0 / dur);
+                std::vector<std::pair<std::string, Stat>> v(stats.begin(), stats.end());
+                std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.second.before != b.second.before ? a.second.before > b.second.before : a.second.total > b.second.total; });
+                int n = 0;
+                for (auto& [k, st] : v) {
+                    if (st.before == 0 || ++n > 40) break;
+                    logger::info("Anatomica detect everything:   {:>3} of the {} replacements came within 1 s after - {} (happened {} times in all, {:.1f} a minute)",
+                                 st.before, repl, k, st.total, st.total * 60.0 / dur);
+                }
+                for (auto& d : detail) logger::info("Anatomica detect everything:   {}", d);
+                logger::info("Anatomica detect everything: end of report");
+                state = std::format("done - replaced {} times; the report is in AnatomicaMenu.log", repl);
+            }
+            void Tick(double now) {   // (the drawing pass)
+                std::unique_lock l(x);
+                if (!on) return;
+                auto* a = RE::TESForm::LookupByID<RE::Actor>(who);
+                auto* r = a ? a->Get3D(false) : nullptr;
+                if (r != root) { if (root) AddL("his whole 3D rebuilt", now); root = r; geoFirst = true; }
+                if (r) {   // every piece of him: replaced, added, taken away
+                    std::map<std::string, std::pair<const void*, const void*>> g;
+                    std::map<std::string, int> seen;
+                    RE::BSVisit::TraverseScenegraphGeometries(r, [&](RE::BSGeometry* geo) {
+                        const char* nm = geo->name.c_str();
+                        std::string k = (nm && *nm) ? nm : "(no name)";
+                        if (int c = seen[k]++; c) k += std::format(" #{}", c + 1);
+                        auto* si = geo->GetGeometryRuntimeData().skinInstance.get();
+                        auto* sp = si ? si->skinPartition.get() : nullptr;
+                        const void* buf = (sp && sp->numPartitions) ? static_cast<const void*>(sp->partitions[0].buffData) : nullptr;
+                        g[k] = { static_cast<const void*>(geo), buf ? buf : static_cast<const void*>(sp) };
+                        return RE::BSVisit::BSVisitControl::kContinue;
+                    });
+                    if (!geoFirst) {
+                        bool body = false;
+                        for (auto& [k, p] : g) {
+                            auto it = geos.find(k);
+                            if (it == geos.end()) { AddL("piece added: " + k, now); if (k.find("Body") != std::string::npos) body = true; }
+                            else if (it->second != p) {
+                                AddL("piece rebuilt: " + k, now);
+                                if (k.find("Body") != std::string::npos) body = true;
+                            }
+                        }
+                        for (auto& [k, p] : geos) if (!g.contains(k)) AddL("piece taken away: " + k, now);
+                        if (body) { ++repl; pending.push_back(now); }
+                    }
+                    geos.swap(g); geoFirst = false;
+                }
+                if (a && g_morph && now - morphAt > 0.25) {   // RaceMenu's shape values, by key (the key is the mod's own name)
+                    morphAt = now;
+                    std::map<std::string, float> m;
+                    MV mv; mv.out = &m;
+                    g_morph->VisitMorphValues(a, mv);
+                    if (!morphFirst) {
+                        std::map<std::string, int> ch;
+                        for (auto& [k, val] : m) { auto it = morphs.find(k); if (it == morphs.end() || std::abs(it->second - val) > 1e-4f) ++ch[k.substr(0, k.find('\x1f'))]; }
+                        for (auto& [k, val] : morphs) if (!m.contains(k)) ++ch[k.substr(0, k.find('\x1f'))];
+                        for (auto& [key, c] : ch) AddL("RaceMenu shape values changed under key " + key, now);
+                    }
+                    morphs.swap(m); morphFirst = false;
+                }
+                // a replacement is scored once the half second after it is in too (pieces rebuilt in the same moment)
+                while (!pending.empty() && now - pending.front() > 0.5) {
+                    const double t = pending.front(); pending.erase(pending.begin());
+                    std::set<std::string> ks;
+                    for (auto& e : recent) if (e.at >= t - 1.0 && e.at <= t + 0.5) ks.insert(e.key);
+                    for (auto& k : ks) ++stats[k].before;
+                    if (detail.size() < 12) {
+                        std::string d = std::format("replacement {} at {:.1f} s - around it:", detail.size() + 1, t - startAt);
+                        int c = 0;
+                        for (auto& k : ks) { if (++c > 14) { d += " ..."; break; } d += " [" + k + "]"; }
+                        detail.push_back(std::move(d));
+                    }
+                }
+                if (now >= until) {
+                    on = false;
+                    Report();
+                    l.unlock();
+                    if (a) a->RemoveAnimationGraphEventSink(&g_ag);
+                } else state = std::format("recording - {:.0f} s left, replaced {} times so far", until - now, repl);
+            }
+        }
         struct EqNote { double at = -100.0; std::string what; bool on = false; };
         std::mutex g_eqx;
         std::unordered_map<RE::FormID, EqNote> g_lastEq;
@@ -1736,8 +1953,9 @@ namespace {
                 std::string what = (nm && *nm) ? nm : (f ? std::format("{:08X}", f->GetFormID()) : std::string("?"));
                 std::lock_guard l(g_eqx);
                 auto& n = g_lastEq[e->actor->GetFormID()];
-                n.at = Now(); n.what = std::move(what); n.on = e->equipped;
+                n.at = Now(); n.what = what; n.on = e->equipped;
                 ++g_eqEvents;
+                if (e->actor->GetFormID() == Detect::who) Detect::Add(e->equipped ? "put on him" : "taken off him", what);   // 2.7.7l
                 return RE::BSEventNotifyControl::kContinue;
             }
         };
@@ -1794,7 +2012,7 @@ namespace {
                 const std::string ck = std::string(name) + "|" + key;
                 auto mi = st.mirror.find(ck);
                 const float was = mi == st.mirror.end() ? std::numeric_limits<float>::quiet_NaN() : mi->second;
-                if (!(std::abs(v - was) <= 0.01f) || (v == 0.0f && was != 0.0f)) { g_morph->SetMorph(a, name, key, v); st.mirror[ck] = v; }
+                if (!(std::abs(v - was) <= 0.003f) || (v == 0.0f && was != 0.0f)) { g_morph->SetMorph(a, name, key, v); st.mirror[ck] = v; }   // (2.7.7l: 0.01 - closer, so a rebuild shows less of a jump)
             }
             float& cur = st.vals[name][key];
             if (std::abs(cur - v) > 1e-5f) { cur = v; st.dirty = true; }
@@ -3660,9 +3878,9 @@ namespace Engine {
                 }
                 help("For the men smoothed every frame: the bulge, the rim and the ring overshoot a little and settle back like soft "
                      "flesh. 0% = none (they follow exactly), 30% a slight give, 100% a few wobbles each stroke.");
-                ch |= Tr::Checkbox("Hands press into his butt", &p.handPress);   // 2.7.7
-                help("Hands and fingers (his partners' and his own) push dents into his butt where they touch, instead of sinking "
-                     "through it when an animation puts them a little too deep. The skin round the hand is drawn in with it.");
+                ch |= Tr::Checkbox("Hands press into his skin", &p.handPress);   // 2.7.7 (2.7.7l: his hips, waist and thighs too)
+                help("His partners' hands and fingers push dents into his butt, hips, waist and thighs where they touch, instead of "
+                     "sinking through when an animation puts them a little too deep. The skin round the hand is drawn in with it.");
                 if (p.handPress) {
                     ImGuiMCP::Indent();
                     ch |= Tr::SliderFloat("Pressed in at most", &p.handPressMax, 0.2f, 6.0f, "%.1f units");
@@ -3674,6 +3892,16 @@ namespace Engine {
                          "so it rests on top instead of sinking in.");
                     if (p.handLift) ch |= Tr::SliderFloat("Lifted at most", &p.handLiftMax, 0.5f, 10.0f, "%.1f units");
                     ImGuiMCP::Unindent();
+                }
+                {   // 2.7.7l
+                    bool rec; std::string st;
+                    { std::lock_guard l(Live::Detect::x); rec = Live::Detect::on; st = Live::Detect::state; }
+                    if (!rec && Tr::Button("Find what rebuilds his body (60 s)")) Live::Detect::Start();
+                    if (!st.empty()) { ImGuiMCP::SameLine(); ImGuiMCP::TextUnformatted(st.c_str()); }
+                    help("For a minute, notes everything that happens to you: things put on and taken off, your animation events, every mod "
+                         "event, spells and hits, every RaceMenu shape value that changes (with the mod's key), and every piece of you that is "
+                         "replaced. Then AnatomicaMenu.log lists what came right before your body was rebuilt, most often first. Start it "
+                         "during a scene, or wherever the belly jumps.");
                 }
                 ImGuiMCP::Unindent();
             }
