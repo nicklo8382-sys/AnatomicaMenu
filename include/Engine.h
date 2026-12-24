@@ -63,6 +63,8 @@ namespace Engine {
         bool handPress = true;      // 2.7.7: hands (and fingers) press dents into his butt instead of sinking through it (live shapes)
         float handPressMax = 2.5f;  // ... pressed in at most this far (units)
         float handPressSoft = 1.2f; // ... how far round the hand the skin is drawn in with it (units)
+        bool handLift = true;       // 2.7.7f: a hand the animation sinks deeper than that is lifted back onto his skin
+        float handLiftMax = 4.0f;   // ... by at most this far (units)
     };
     PerfSettings& Perf();
     bool PerfSection();                           // its menu section (true = changed)

@@ -877,6 +877,8 @@ namespace {
                 p.handPress = ini.GetBoolValue("Performance", "HandPress", p.handPress);   // 2.7.7
                 p.handPressMax = std::clamp(GetF(ini, "Performance", "HandPressMax", p.handPressMax), 0.2f, 6.0f);
                 p.handPressSoft = std::clamp(GetF(ini, "Performance", "HandPressSoft", p.handPressSoft), 0.0f, 4.0f);
+                p.handLift = ini.GetBoolValue("Performance", "HandLift", p.handLift);   // 2.7.7f
+                p.handLiftMax = std::clamp(GetF(ini, "Performance", "HandLiftMax", p.handLiftMax), 0.0f, 10.0f);
                 p.bulgeRate = std::clamp(static_cast<int>(ini.GetLongValue("Performance", "BulgeRate", p.bulgeRate)), 1, 12);
             }
             g.loadDelay = GetF(ini, "Colour", "LoadDelay", g.loadDelay);
@@ -1045,6 +1047,8 @@ namespace {
             ini.SetBoolValue("Performance", "HandPress", p.handPress);
             ini.SetDoubleValue("Performance", "HandPressMax", p.handPressMax);
             ini.SetDoubleValue("Performance", "HandPressSoft", p.handPressSoft);
+            ini.SetBoolValue("Performance", "HandLift", p.handLift);
+            ini.SetDoubleValue("Performance", "HandLiftMax", p.handLiftMax);
             ini.SetDoubleValue("Performance", "LiveSoftSettle", p.liveJiggle);
             ini.SetLongValue("Performance", "BulgeRate", p.bulgeRate);
         }
