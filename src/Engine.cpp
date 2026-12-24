@@ -730,6 +730,7 @@ namespace {
                 std::vector<RE::NiPoint3> p, d, n; std::vector<float> k; bool any = false; int ver = 0;   // (2.7.7d: n - its skin's outward direction, bind space)   // (k: how much it may be pressed - none at the hole's rim)
             };
             mutable Dent dent; mutable int litDent = -1; bool dentTried = false;
+            mutable int dentSent = -1;   // 2.7.7h: (the dents last written)
             std::vector<std::pair<std::string, float>> baked;   // 2.7.7f: the shapes RaceMenu built into this buffer (its base holds them)
             bool bakedRead = false;
         };
@@ -1116,6 +1117,7 @@ namespace {
         // left off by the end
         void QueueBuilt(const Buf& b, const Tot& w, bool exact = true) {
             auto v = Build(b, w);
+            b.dentSent = b.dent.ver;
             if (v.empty()) return;
             const std::uint32_t off = b.t.lo * b.stride;
             if (b.last.size() == v.size() && ++b.sinceFull < 120) {
@@ -1217,7 +1219,9 @@ namespace {
                     const Tot w = Step(st, now, done);
                     // 2.7.6c (Performance options): skipped when it barely changed, or over the rate cap - never the last one
                     bool write = true;
-                    if (!done) {
+                    bool dentNew = false;   // 2.7.7h: the hands' dents changed - written even when his shapes barely did
+                    for (auto& b : st.bufs) if (b.dent.ver != b.dentSent) { dentNew = true; break; }
+                    if (!done && !dentNew) {
                         if (g_perf.liveMaxRate > 0 && now - st.writeAt < 1.0 / g_perf.liveMaxRate - 0.002) write = false;
                         if (write && g_perf.liveSkipTiny && Near(w, st.shown, 0.003f)) write = false;
                     }
@@ -1295,9 +1299,21 @@ namespace {
                 const RE::NiTransform& pw = h->parent->world;
                 if (pw.scale < 1e-4f) continue;
                 h->local.translate += (pw.rotate.Transpose() * L.cur[sd]) * (1.0f / pw.scale);
+                // 2.7.7i: and its place (and its fingers') worked out now - this frame's were already worked out by the time the pose
+                // is done, and the next pose put the hand back, so the lift never showed (the log: lifted the full 10 units, every
+                // frame, and the hand still through his butt). As the schlong guide does
+                RE::NiUpdateData ud{};
+                h->Update(ud);
                 L.applied[sd] = L.cur[sd];
             }
         }
+        // 2.7.7g: only for a man in a scene, and never his own hands - standing after the scene, his hands by his sides reached
+        // into his butt and thighs: dents every frame (2,400 vertices, 5.8 ms) and his own hands pushed 4 units out - the prints
+        // that stayed and moved about after the scene
+        std::unordered_set<RE::FormID> g_inScene;
+        struct OwnerStat { long frames = 0, balls = 0, touching = 0; float need = 0.0f; };
+        std::map<RE::FormID, OwnerStat> g_ownerStat;   // 2.7.7h: whose hands were near, and how deep the animation put them
+        void SceneState(RE::FormID id, bool in) { std::lock_guard lk(g_lx); if (in) g_inScene.insert(id); else g_inScene.erase(id); }
         double g_dentAt = 0.0;
         void Dents(double now) {   // (g_lx held)
             const float dt = static_cast<float>(std::clamp(now - g_dentAt, 0.0, 0.1));
@@ -1321,18 +1337,21 @@ namespace {
                 auto* a = RE::TESForm::LookupByID<RE::Actor>(id);
                 struct RB { RE::NiPoint3 c, ca; float r; RE::FormID who; int side; };
                 std::vector<RB> reach;
-                if (g_perf.handPress && a && a->Is3DLoaded()) {
+                if (g_perf.handPress && a && a->Is3DLoaded() && g_inScene.contains(id)) {
                     auto& me = BallsOf(a, now);
                     if (me.pelvis) {
                         const RE::NiPoint3 pv = me.pelvis->world.translate;
                         for (auto* o : owners) {
-                            if (o->GetPosition().GetDistance(a->GetPosition()) > 250.0f) continue;
+                            if (o == a || o->GetPosition().GetDistance(a->GetPosition()) > 250.0f) continue;   // (2.7.7g: not his own)
                             auto& ob = BallsOf(o, now);
+                            auto& os = g_ownerStat[o->GetFormID()]; ++os.frames;
                             RE::NiPoint3 ap[2]{};
                             { std::lock_guard l(g_liftx); if (auto it = g_lift.find(o->GetFormID()); it != g_lift.end()) { ap[0] = it->second.applied[0]; ap[1] = it->second.applied[1]; } }
                             for (auto& B : ob.b)
-                                if (B.n && B.n->world.translate.GetDistance(pv) < 32.0f)
+                                if (B.n && B.n->world.translate.GetDistance(pv) < 32.0f) {
                                     reach.push_back({B.n->world.translate, B.n->world.translate - ap[B.side], B.r, o->GetFormID(), B.side});
+                                    ++os.balls;
+                                }
                         }
                     }
                 }
@@ -1385,6 +1404,7 @@ namespace {
                                     const float ha = ca.Dot(nw), la = (ca - nw * ha).Length();
                                     if (la < r) {
                                         const float need = std::sqrt(r * r - la * la) - ha;
+                                        if (need > 0.0f) { auto& os2 = g_ownerStat[RBk.who]; ++os2.touching; os2.need = std::max(os2.need, need); }
                                         if (need > mx) { auto& lx = liftNeed[{RBk.who, RBk.side}]; if (need - mx > lx.first) lx.first = need - mx; lx.second += nw * (need - mx); }
                                     }
                                 }
@@ -1905,6 +1925,17 @@ namespace {
                     if (g_dentFrames)
                         logger::info("Anatomica live shapes: hands pressing - {} frames with a dent (about {} vertices pressed each), deepest {:.2f}, {:.3f} ms a frame with one",
                                      g_dentFrames, g_dentVerts / std::max(1L, g_dentFrames), g_dentDeep, g_dentUs / 1000.0 / std::max(1L, g_dentFrames));
+                    if (!g_ownerStat.empty()) {   // 2.7.7h
+                        std::string o;
+                        for (auto& [fid, os] : g_ownerStat) {
+                            auto* ao = RE::TESForm::LookupByID<RE::Actor>(fid);
+                            const char* nm = ao ? ao->GetDisplayFullName() : nullptr;
+                            o += std::format("{}{} {:08X}: near on {} frames, {} hand / finger points in reach, touching him {} times, sunk in up to {:.2f}",
+                                             o.empty() ? "" : " | ", nm ? nm : "?", fid, os.frames, os.balls, os.touching, os.need);
+                        }
+                        logger::info("Anatomica live shapes: hands near him - {}", o);
+                        g_ownerStat.clear();
+                    }
                     if (g_liftFrames)   // 2.7.7f
                         logger::info("Anatomica live shapes: hands lifted onto his skin on {} frames, by {:.2f} at most", g_liftFrames, g_liftMost);
                     if (g_vChanged || g_vKept || g_fullN)
@@ -2041,6 +2072,7 @@ namespace {
         Prof::who = act ? act->GetFormID() : 0;
         Prof::Lap lap(Prof::Start);
         Live::Warm(act);   // 2.7.7b
+        Live::SceneState(act->GetFormID(), s.inScene);   // 2.7.7g (last tick's)
         if (!s.init) {   // pick up where a save left him
             s.init = true;
             s.dil = std::clamp(GetMorph(act, "AGDil", K), 0.0f, 1.0f);
