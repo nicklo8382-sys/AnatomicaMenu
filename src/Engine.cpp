@@ -444,7 +444,7 @@ namespace {
         }
     }
 
-    namespace Live { void LiftHands(RE::Actor* a); }
+    namespace Live { void LiftHands(RE::Actor* a); namespace Detect { void Add(const std::string& kind, const std::string& what); } }   // (2.7.7m: Detect below)
     // the game's own call that poses an actor each frame: ours runs right after it
     struct AnimHook {
         static void Char(RE::Character* a, float dt) {
@@ -567,6 +567,7 @@ namespace {
     std::unordered_map<RE::FormID, RbWant> g_rb;
     void Rebuild(RE::Actor* a, bool urgent) {
         if (!a || !g_morph) return;
+        if (a->IsPlayerRef()) Live::Detect::Add("Anatomica asked RaceMenu to rebuild him", urgent ? "at once" : "soon");   // 2.7.7m
         std::lock_guard l(g_rbMx);
         auto [it, fresh] = g_rb.try_emplace(a->GetFormID());
         if (fresh) it->second.since = Now();
@@ -1006,6 +1007,7 @@ namespace {
             std::unordered_set<std::string> cleared;   // shape|key taken off RaceMenu
             std::unordered_map<std::string, float> mirror;   // 2.7.7f: shape|key -> the value RaceMenu holds (kept in step)
             std::unordered_set<std::string> covered;   // 2.7.6e: the shapes his found buffers really hold (the rest stay with RaceMenu)
+            std::unordered_map<std::string, double> coveredAt;   // 2.7.7m: when each was last held
             std::string desc;                          // 2.7.6e: (what was found on him, for the log - written when it changes)
             std::vector<Buf> bufs;
             bool dirty = true, needRb = false, active = false;
@@ -1248,7 +1250,11 @@ namespace {
         // hands and fingers of everyone near him as balls; each pressable vertex of his butt that a ball reaches is pushed out of
         // it (and the skin round it drawn in a little), worked back into the buffer's own space through his skinning, eased in and
         // out, and written with his shapes. A hand the animation puts too deep no longer sinks through his butt - it leaves a dent
-        struct Ball { RE::NiPointer<RE::NiAVObject> n; float r; int side; };
+        struct Ball {
+            RE::NiPointer<RE::NiAVObject> n; float r; int side;
+            RE::NiPointer<RE::NiAVObject> n2{}; float t = 0.0f;   // 2.7.7m: (a point along or past two bones - his palm, a fingertip)
+            RE::NiPoint3 Pos() const { const RE::NiPoint3 a = n->world.translate; return n2 ? a + (n2->world.translate - a) * t : a; }
+        };
         struct Balls { const void* root = nullptr; double at = -100.0; std::vector<Ball> b; RE::NiPointer<RE::NiAVObject> pelvis, hand[2]; };
         std::unordered_map<RE::FormID, Balls> g_balls;
         long g_dentFrames = 0, g_dentVerts = 0; float g_dentDeep = 0.0f; double g_dentUs = 0.0;
@@ -1262,10 +1268,22 @@ namespace {
                     static const char* kS[2] = {"L", "R"};
                     for (int sd = 0; sd < 2; ++sd) {
                         if (auto* o = root->GetObjectByName(RE::BSFixedString(kHand[sd]))) { h.b.push_back({RE::NiPointer<RE::NiAVObject>(o), 1.4f, sd}); h.hand[sd] = RE::NiPointer<RE::NiAVObject>(o); }
+                        // 2.7.7m: every finger joint (their first was missed: Finger10, 20 ...), each fingertip (past its last joint) and
+                        // the palm - the hand's bone is at the wrist, the joints stop short of the tips: a palm and fingertips buried in
+                        // his hip were never seen (the log: "sunk in" 2.8 at most with the whole hand inside him)
+                        RE::NiAVObject* fj[5][3]{};
                         for (int f = 0; f <= 4; ++f)
-                            for (int j = 1; j <= 2; ++j)
-                                if (auto* o = root->GetObjectByName(RE::BSFixedString(std::format("NPC {} Finger{}{} [{}F{}{}]", kS[sd], f, j, kS[sd], f, j))))
+                            for (int j = 0; j <= 2; ++j)
+                                if (auto* o = root->GetObjectByName(RE::BSFixedString(std::format("NPC {} Finger{}{} [{}F{}{}]", kS[sd], f, j, kS[sd], f, j)))) {
+                                    fj[f][j] = o;
                                     h.b.push_back({RE::NiPointer<RE::NiAVObject>(o), f == 0 ? 0.6f : 0.5f, sd});
+                                }
+                        for (int f = 0; f <= 4; ++f)
+                            if (fj[f][1] && fj[f][2]) h.b.push_back({RE::NiPointer<RE::NiAVObject>(fj[f][1]), 0.45f, sd, RE::NiPointer<RE::NiAVObject>(fj[f][2]), 1.9f});
+                        if (h.hand[sd] && fj[2][0]) {
+                            h.b.push_back({h.hand[sd], 1.5f, sd, RE::NiPointer<RE::NiAVObject>(fj[2][0]), 0.35f});
+                            h.b.push_back({h.hand[sd], 1.4f, sd, RE::NiPointer<RE::NiAVObject>(fj[2][0]), 0.7f});
+                        }
                     }
                     if (auto* o = root->GetObjectByName(RE::BSFixedString("NPC Pelvis [Pelv]"))) h.pelvis = RE::NiPointer<RE::NiAVObject>(o);
                 }
@@ -1353,17 +1371,21 @@ namespace {
                             auto& os = g_ownerStat[o->GetFormID()]; ++os.frames;
                             RE::NiPoint3 ap[2]{};
                             { std::lock_guard l(g_liftx); if (auto it = g_lift.find(o->GetFormID()); it != g_lift.end()) { ap[0] = it->second.applied[0]; ap[1] = it->second.applied[1]; } }
-                            for (auto& B : ob.b)
-                                if (B.n && B.n->world.translate.GetDistance(pv) < 48.0f) {   // (2.7.7l: 32 - his waist too)
-                                    reach.push_back({B.n->world.translate, B.n->world.translate - ap[B.side], B.r, o->GetFormID(), B.side});
+                            for (auto& B : ob.b) {
+                                if (!B.n) continue;
+                                const RE::NiPoint3 bp = B.Pos();
+                                if (bp.GetDistance(pv) < 48.0f) {   // (2.7.7l: 32 - his waist too)
+                                    reach.push_back({bp, bp - ap[B.side], B.r, o->GetFormID(), B.side});
                                     ++os.balls;
                                 }
+                            }
                         }
                     }
                 }
                 bool any = false;
                 RE::NiPoint3 pelvisW{};
                 if (a) { auto& me = BallsOf(a, now); if (me.pelvis) pelvisW = me.pelvis->world.translate; }
+                std::map<const void*, std::vector<RE::NiPoint3>> wantOf;   // 2.7.7m: (worked out once a shape - its buffers hold the same skin)
                 for (auto& b : st.bufs) {
                     auto& D = b.dent;
                     if (D.idx.empty() || (!D.any && reach.empty())) continue;
@@ -1371,7 +1393,11 @@ namespace {
                     auto* si = b.geo ? b.geo->GetGeometryRuntimeData().skinInstance.get() : nullptr;
                     auto* sd = si ? si->skinData.get() : nullptr;
                     std::vector<RE::NiPoint3> want(D.idx.size(), RE::NiPoint3{});
-                    if (!reach.empty() && sd && si->bones) {
+                    const void* wk = static_cast<const void*>(b.geo.get());
+                    auto wf = wantOf.find(wk);
+                    const bool reuse = wf != wantOf.end() && wf->second.size() == want.size();
+                    if (reuse) want = wf->second;
+                    if (!reuse && !reach.empty() && sd && si->bones) {
                         const std::uint32_t nb = sd->GetBoneCount();
                         std::vector<RE::NiTransform> M(nb);
                         std::vector<char> ok(nb, 0);
@@ -1387,14 +1413,18 @@ namespace {
                         };
                         // 2.7.7l: only the skin near a hand worked out fully - his whole hips and thighs are pressable now; each vertex
                         // placed first by its strongest bone alone (one transform) and skipped when no ball is anywhere near it
-                        RE::NiPoint3 bl{ 1e30f, 1e30f, 1e30f }, bh{ -1e30f, -1e30f, -1e30f };
+                        // 2.7.7m: a box round each hand (one box round both took in everything between them - 15 ms a frame)
+                        struct Box { RE::NiPoint3 lo{ 1e30f, 1e30f, 1e30f }, hi{ -1e30f, -1e30f, -1e30f }; };
+                        std::map<std::pair<RE::FormID, int>, Box> boxes;
                         {
-                            const float pad = mx + (g_perf.handLift ? std::clamp(g_perf.handLiftMax, 0.0f, 10.0f) : 0.0f) + soft + 6.0f;
-                            for (auto& RBk : reach)
+                            const float pad = mx + (g_perf.handLift ? std::clamp(g_perf.handLiftMax, 0.0f, 10.0f) : 0.0f) + soft + 2.0f;
+                            for (auto& RBk : reach) {
+                                auto& bx = boxes[{ RBk.who, RBk.side }];
                                 for (const RE::NiPoint3* c : { &RBk.c, &RBk.ca }) {
-                                    bl.x = std::min(bl.x, c->x - RBk.r - pad); bl.y = std::min(bl.y, c->y - RBk.r - pad); bl.z = std::min(bl.z, c->z - RBk.r - pad);
-                                    bh.x = std::max(bh.x, c->x + RBk.r + pad); bh.y = std::max(bh.y, c->y + RBk.r + pad); bh.z = std::max(bh.z, c->z + RBk.r + pad);
+                                    bx.lo.x = std::min(bx.lo.x, c->x - RBk.r - pad); bx.lo.y = std::min(bx.lo.y, c->y - RBk.r - pad); bx.lo.z = std::min(bx.lo.z, c->z - RBk.r - pad);
+                                    bx.hi.x = std::max(bx.hi.x, c->x + RBk.r + pad); bx.hi.y = std::max(bx.hi.y, c->y + RBk.r + pad); bx.hi.z = std::max(bx.hi.z, c->z + RBk.r + pad);
                                 }
+                            }
                         }
                         for (std::size_t q = 0; q < D.idx.size(); ++q) {
                             {
@@ -1404,7 +1434,10 @@ namespace {
                                 const auto* m0 = mOf(D.bone[q][kb]);
                                 if (!m0) continue;
                                 const RE::NiPoint3 x0 = *m0 * D.p[q];
-                                if (x0.x < bl.x || x0.y < bl.y || x0.z < bl.z || x0.x > bh.x || x0.y > bh.y || x0.z > bh.z) continue;
+                                bool inBox = false;
+                                for (auto& [bk, bx] : boxes)
+                                    if (x0.x >= bx.lo.x && x0.y >= bx.lo.y && x0.z >= bx.lo.z && x0.x <= bx.hi.x && x0.y <= bx.hi.y && x0.z <= bx.hi.z) { inBox = true; break; }
+                                if (!inBox) continue;
                             }
                             RE::NiPoint3 x{}; RE::NiMatrix3 A; for (auto& row : A.entry) for (auto& e : row) e = 0.0f;
                             float wt = 0.0f;
@@ -1454,6 +1487,7 @@ namespace {
                             if (!Inv3(A, Ai)) continue;
                             want[q] = Ai * push * D.k[q];
                         }
+                        wantOf[wk] = want;
                     }
                     // eased: in quickly, out a little slower (a hand lifting off leaves the skin to come back, not snap)
                     const float kin = 1.0f - std::exp(-dt / 0.03f), kout = 1.0f - std::exp(-dt / 0.10f);
@@ -1720,6 +1754,7 @@ namespace {
             for (auto& [gn, sm] : pieces)
                 if (!written.contains(gn))
                     for (auto& [nm2, mo] : *sm) st.covered.erase(nm2);
+            for (auto& nm2 : st.covered) st.coveredAt[nm2] = now;   // 2.7.7m
             {
                 std::string dsc;
                 for (auto& [gn, why] : found) dsc += std::format("{}{}: {}", dsc.empty() ? "" : " | ", gn, why);
@@ -2004,7 +2039,18 @@ namespace {
             auto& st = g_act[a->GetFormID()];
             const double now = Now();
             if (st.ok == -1 || (st.ok == 0 && now - st.scanAt > 5.0)) Scan(a, st, now);
-            if (st.ok != 1 || !st.covered.contains(name)) { ++g_fallback; return false; }   // (2.7.6e: a shape none of his found buffers hold: RaceMenu's)
+            if (st.ok != 1 || !st.covered.contains(name)) {   // (2.7.6e: a shape none of his found buffers hold: RaceMenu's)
+                // 2.7.7m: unless he held it a moment ago - right after RaceMenu rebuilds him, his 3BA_Anus pieces come a little after his
+                // body, and in between the ring and gape shapes were handed to RaceMenu, which asked another rebuild, and so on: his
+                // body was rebuilt in bursts of four every ~12 s (the belly's twitch). Kept here: RaceMenu holds its value anyway
+                // (below), and it is written again as soon as his pieces are found
+                auto ca = st.coveredAt.find(name);
+                if (ca == st.coveredAt.end() || now - ca->second > 3.0) {
+                    ++g_fallback;
+                    if (a->IsPlayerRef()) Detect::Add("a shape left to RaceMenu", std::string(name) + " (" + key + ")");
+                    return false;
+                }
+            }
             // 2.7.7f: kept in RaceMenu too (its value only - no rebuild asked): whoever rebuilds his body next builds the shapes into
             // the new buffer (taken off again when it is written). Before, they were taken off RaceMenu, and every rebuild by
             // something else showed one frame of him without them
