@@ -1393,6 +1393,10 @@ namespace {
                     }
                 }
                 bool any = false;
+                // 2.7.7s: each ball's nearest skin point (and how far under it the animation had the ball) - the lift was measured only
+                // where a vertex lay within the ball's own small radius of its centre's line: a hand put 9 deep was lifted 1.6
+                std::vector<float> nearD(reach.size(), 1e30f), nearPen(reach.size(), 0.0f);
+                std::vector<RE::NiPoint3> nearN(reach.size());
                 RE::NiPoint3 pelvisW{};
                 if (a) { auto& me = BallsOf(a, now); if (me.pelvis) pelvisW = me.pelvis->world.translate; }
                 std::map<const void*, std::vector<RE::NiPoint3>> wantOf;   // 2.7.7m: (worked out once a shape - its buffers hold the same skin)
@@ -1448,6 +1452,27 @@ namespace {
                                 for (auto& [bk, bx] : boxes)
                                     if (x0.x >= bx.lo.x && x0.y >= bx.lo.y && x0.z >= bx.lo.z && x0.x <= bx.hi.x && x0.y <= bx.hi.y && x0.z <= bx.hi.z) { inBox = true; break; }
                                 if (!inBox) continue;
+                                // 2.7.7t: the lift measured here, from this cheap placing (each ball's nearest skin), and the full skinning
+                                // done only for skin near enough a ball to be pressed - with the hand settings at their highest every vertex
+                                // in a 27-unit box round each hand was skinned in full: 6,400 a frame, 13 ms
+                                RE::NiPoint3 nw0 = m0->rotate * D.n[q];
+                                const float nl0 = nw0.Length();
+                                if (nl0 > 1e-6f) {
+                                    nw0 = nw0 * (1.0f / nl0);
+                                    if (nw0.Dot(x0 - pelvisW) < 0.0f) nw0 = nw0 * -1.0f;
+                                }
+                                bool pressNear = false;
+                                for (std::size_t bi = 0; bi < reach.size(); ++bi) {
+                                    const auto& RBk = reach[bi];
+                                    if (g_perf.handLift && nl0 > 1e-6f) {
+                                        const RE::NiPoint3 ca = RBk.ca - x0;
+                                        const float d2 = ca.SqrLength();
+                                        if (d2 < nearD[bi]) { nearD[bi] = d2; nearN[bi] = nw0; nearPen[bi] = RBk.r - ca.Dot(nw0); }
+                                    }
+                                    const float reachP = RBk.r + soft + mx + 2.0f;
+                                    if ((RBk.c - x0).SqrLength() < reachP * reachP) pressNear = true;
+                                }
+                                if (!pressNear) continue;
                             }
                             RE::NiPoint3 x{}; RE::NiMatrix3 A; for (auto& row : A.entry) for (auto& e : row) e = 0.0f;
                             float wt = 0.0f;
@@ -1472,18 +1497,7 @@ namespace {
                             const float deepest = mx + (g_perf.handLift ? std::clamp(g_perf.handLiftMax, 0.0f, 15.0f) : 0.0f) + 2.0f;
                             for (auto& RBk : reach) {
                                 const RE::NiPoint3& c = RBk.c; const float r = RBk.r;
-                                if (g_perf.handLift) {   // 2.7.7f: how far past the dent the animation had this ball (lifts its hand)
-                                    const RE::NiPoint3 ca = RBk.ca - x;
-                                    const float ha = ca.Dot(nw), la = (ca - nw * ha).Length();
-                                    if (la < r && ha > -(deepest + r)) {
-                                        const float need = std::sqrt(r * r - la * la) - ha;
-                                        if (need > 0.0f) { auto& os2 = g_ownerStat[RBk.who]; ++os2.touching; os2.need = std::max(os2.need, need); }
-                                        // 2.7.7o: lifted from half the dent's depth (it took the whole dent first, and a hand put 3 deep was
-                                        // lifted 0.2 - the dent can't hide the hand's own outline: the rest of it showed carved into him)
-                                        const float from = 0.25f * mx;   // (2.7.7p: a quarter - half still left the hand's edge a little in)
-                                        if (need > from) { auto& lx = liftNeed[{RBk.who, RBk.side}]; if (need - from > lx.first) lx.first = need - from; lx.second += nw * (need - from); }
-                                    }
-                                }
+                                // (2.7.7t: the lift is measured above, from every vertex in the box)
                                 const RE::NiPoint3 cv = c - x;
                                 const float h = cv.Dot(nw);                     // the ball's centre above his skin (below: < 0)
                                 const RE::NiPoint3 lat = cv - nw * h;
@@ -1520,6 +1534,20 @@ namespace {
                     if (moved > 0.004f || (was && !bany)) {
                         ++D.ver;
                         if (st.blendDone || st.tier != 0) { QueueBuilt(b, st.shown); b.written = true; }   // (while he is blended every frame the worker writes it with his shapes; 2.7.7f: otherwise always - after the scene the last dent stayed on him)
+                    }
+                }
+                if (g_perf.handLift) {   // 2.7.7s: the hands' lifts from their balls' nearest skin
+                    const float from = 0.25f * mx;
+                    const float deepest = mx + std::clamp(g_perf.handLiftMax, 0.0f, 15.0f) + 2.0f;
+                    for (std::size_t bi = 0; bi < reach.size(); ++bi) {
+                        if (nearD[bi] > 1e29f || std::sqrt(nearD[bi]) > deepest + reach[bi].r) continue;
+                        const float need = nearPen[bi];
+                        if (need > 0.0f) { auto& os2 = g_ownerStat[reach[bi].who]; ++os2.touching; os2.need = std::max(os2.need, need); }
+                        if (need > from) {
+                            auto& lx = liftNeed[{reach[bi].who, reach[bi].side}];
+                            if (need - from > lx.first) lx.first = need - from;
+                            lx.second += nearN[bi] * (need - from);
+                        }
                     }
                 }
                 if (any) { st.flatAt = now; ++g_dentFrames; }
@@ -1957,9 +1985,41 @@ namespace {
                 }
                 return out.empty() ? "?" : out;
             }
+            // 2.7.7s: and a rebuild that would change nothing is skipped - Curse of Life asks for five every ~12 s (pregnancy belly,
+            // its ovi shapes, cum inflation, weight gain, breast size) whether anything changed or not: 46 rebuilds a minute of the
+            // whole body, the belly's twitch. Skipped when none of his shape values (Anatomica's own left out - they are live) and
+            // not his weight changed since the last one done
+            std::mutex g_umwMx;
+            std::unordered_map<RE::FormID, std::pair<std::uint64_t, double>> g_umwLast;
+            long g_umwSkipped = 0, g_umwDone = 0;
             void PapUmw(RE::BSScript::IVirtualMachine*, RE::VMStackID a_id, RE::StaticFunctionTag*, RE::TESObjectREFR* a_ref) {
-                if (a_ref && a_ref->IsPlayerRef()) Add("a Papyrus script asked RaceMenu to rebuild him", PapCaller(a_id));
-                if (a_ref && g_morph) { if (g_umwOrig) g_umwOrig(g_morph, a_ref, false); else g_morph->UpdateModelWeight(a_ref, false); }
+                if (!a_ref || !g_morph) return;
+                std::uint64_t h = 1469598103934665603ull;
+                {
+                    std::map<std::string, float> m;
+                    MV mv; mv.out = &m;
+                    g_morph->VisitMorphValues(a_ref, mv);
+                    for (auto& [k, v] : m) {
+                        if (k.rfind("Anatomica", 0) == 0) continue;
+                        for (char ch : k) h = (h ^ static_cast<std::uint8_t>(ch)) * 1099511628211ull;
+                        h = (h ^ static_cast<std::uint32_t>(std::lround(v * 1000.0f))) * 1099511628211ull;
+                    }
+                    if (auto* act = a_ref->As<RE::Actor>())
+                        if (auto* npc = act->GetActorBase()) h = (h ^ static_cast<std::uint32_t>(std::lround(npc->weight * 100.0f))) * 1099511628211ull;
+                    if (auto* r3 = a_ref->Get3D(false)) h = (h ^ reinterpret_cast<std::uintptr_t>(r3)) * 1099511628211ull;
+                }
+                bool same = false;
+                {
+                    std::lock_guard l(g_umwMx);
+                    auto& L = g_umwLast[a_ref->GetFormID()];
+                    const double t = Now();
+                    same = L.second > 0.0 && L.first == h && t - L.second < 120.0;
+                    if (!same) L = { h, t };
+                    if (same) ++g_umwSkipped; else ++g_umwDone;
+                }
+                if (a_ref->IsPlayerRef()) Add(same ? "a Papyrus script's rebuild skipped (nothing changed)" : "a Papyrus script asked RaceMenu to rebuild him", PapCaller(a_id));
+                if (same) return;
+                if (g_umwOrig) g_umwOrig(g_morph, a_ref, false); else g_morph->UpdateModelWeight(a_ref, false);
             }
             void WatchPapyrus() {
                 static bool done = false;
@@ -1967,7 +2027,7 @@ namespace {
                 done = true;
                 if (auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton()) {
                     vm->RegisterFunction("UpdateModelWeight", "NiOverride", PapUmw);
-                    logger::info("Anatomica detect everything: watching Papyrus scripts' NiOverride.UpdateModelWeight");
+                    logger::info("Anatomica: Papyrus scripts' NiOverride.UpdateModelWeight goes through Anatomica now (rebuilds that change nothing are skipped)");
                 }
             }
             void Start() {
@@ -2007,6 +2067,15 @@ namespace {
                 state = std::format("done - replaced {} times; the report is in AnatomicaMenu.log", repl);
             }
             void Tick(double now) {   // (the drawing pass)
+                {   // 2.7.7s: Papyrus rebuild requests watched from the start (not only while recording) - so the ones that change
+                    // nothing are always skipped
+                    static double firstAt = 0.0;
+                    static bool bound = false;
+                    if (!bound) {
+                        if (firstAt <= 0.0) firstAt = now;
+                        else if (now - firstAt > 10.0 && g_morph) { bound = true; HookUmw(); WatchPapyrus(); }
+                    }
+                }
                 std::unique_lock l(x);
                 if (!on) return;
                 auto* a = RE::TESForm::LookupByID<RE::Actor>(who);
