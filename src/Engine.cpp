@@ -1427,7 +1427,7 @@ namespace {
                         struct Box { RE::NiPoint3 lo{ 1e30f, 1e30f, 1e30f }, hi{ -1e30f, -1e30f, -1e30f }; };
                         std::map<std::pair<RE::FormID, int>, Box> boxes;
                         {
-                            const float pad = mx + (g_perf.handLift ? std::clamp(g_perf.handLiftMax, 0.0f, 10.0f) : 0.0f) + soft + 2.0f;
+                            const float pad = mx + (g_perf.handLift ? std::clamp(g_perf.handLiftMax, 0.0f, 15.0f) : 0.0f) + soft + 2.0f;
                             for (auto& RBk : reach) {
                                 auto& bx = boxes[{ RBk.who, RBk.side }];
                                 for (const RE::NiPoint3* c : { &RBk.c, &RBk.ca }) {
@@ -1469,7 +1469,7 @@ namespace {
                             // 2.7.7j: a ball deeper under this vertex's skin than any hand could be pressed or lifted is on the far
                             // side of him (its line through his body passes the hand): not this skin's (the log had hands "sunk in"
                             // 49 units - his other cheek's skin - and the lift was pulled every way at once)
-                            const float deepest = mx + (g_perf.handLift ? std::clamp(g_perf.handLiftMax, 0.0f, 10.0f) : 0.0f) + 2.0f;
+                            const float deepest = mx + (g_perf.handLift ? std::clamp(g_perf.handLiftMax, 0.0f, 15.0f) : 0.0f) + 2.0f;
                             for (auto& RBk : reach) {
                                 const RE::NiPoint3& c = RBk.c; const float r = RBk.r;
                                 if (g_perf.handLift) {   // 2.7.7f: how far past the dent the animation had this ball (lifts its hand)
@@ -1525,7 +1525,7 @@ namespace {
                 if (any) { st.flatAt = now; ++g_dentFrames; }
             }
             {   // 2.7.7f: the hands' lifts, eased (up quickly, back down a little slower)
-                const float lmax = g_perf.handLift ? std::clamp(g_perf.handLiftMax, 0.0f, 10.0f) : 0.0f;
+                const float lmax = g_perf.handLift ? std::clamp(g_perf.handLiftMax, 0.0f, 15.0f) : 0.0f;
                 const float kin = 1.0f - std::exp(-dt / 0.05f), kout = 1.0f - std::exp(-dt / 0.15f);
                 std::lock_guard l(g_liftx);
                 for (auto& [k, v] : liftNeed) {
@@ -1938,10 +1938,43 @@ namespace {
                 REL::safe_write(reinterpret_cast<std::uintptr_t>(&vt[idx]), &mine, sizeof(mine));
                 logger::info("Anatomica detect everything: watching RaceMenu's rebuild call (slot {}, {})", idx, ModuleOf(g_umwOrig));
             }
+            // 2.7.7r: no plugin asked through RaceMenu's interface (the hook above saw none of 21 rebuilds) - so a Papyrus script:
+            // NiOverride.UpdateModelWeight is bound to Anatomica's own while recording, which names the script and function that
+            // called it (from its running stack) and then does what RaceMenu's did
+            std::string PapCaller(RE::VMStackID a_id) {
+                auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton();
+                if (!vm) return "?";
+                RE::BSSpinLockGuard g(vm->runningStacksLock);
+                auto it = vm->allRunningStacks.find(a_id);
+                if (it == vm->allRunningStacks.end() || !it->second) return "?";
+                std::string out;
+                int n = 0;
+                for (auto* f = it->second->top; f && n < 3; f = f->previousFrame) {
+                    auto* fn = f->owningFunction.get();
+                    if (!fn || fn->GetIsNative()) continue;
+                    out += std::format("{}{}.{}", n ? " <- " : "", fn->GetObjectTypeName().c_str(), fn->GetName().c_str());
+                    ++n;
+                }
+                return out.empty() ? "?" : out;
+            }
+            void PapUmw(RE::BSScript::IVirtualMachine*, RE::VMStackID a_id, RE::StaticFunctionTag*, RE::TESObjectREFR* a_ref) {
+                if (a_ref && a_ref->IsPlayerRef()) Add("a Papyrus script asked RaceMenu to rebuild him", PapCaller(a_id));
+                if (a_ref && g_morph) { if (g_umwOrig) g_umwOrig(g_morph, a_ref, false); else g_morph->UpdateModelWeight(a_ref, false); }
+            }
+            void WatchPapyrus() {
+                static bool done = false;
+                if (done || !g_morph) return;
+                done = true;
+                if (auto* vm = RE::BSScript::Internal::VirtualMachine::GetSingleton()) {
+                    vm->RegisterFunction("UpdateModelWeight", "NiOverride", PapUmw);
+                    logger::info("Anatomica detect everything: watching Papyrus scripts' NiOverride.UpdateModelWeight");
+                }
+            }
             void Start() {
                 auto* pc = RE::PlayerCharacter::GetSingleton();
                 if (!pc || !pc->Is3DLoaded()) { state = "the player isn't loaded"; return; }
                 HookUmw();   // 2.7.7q
+                WatchPapyrus();   // 2.7.7r
                 static bool sinks = false;
                 if (!sinks) {
                     sinks = true;
@@ -4007,7 +4040,7 @@ namespace Engine {
                     ch |= Tr::Checkbox("Lift hands onto his skin", &p.handLift);   // 2.7.7f
                     help("A hand the animation puts deeper than the dent can go is moved back out onto his skin (the whole hand, fingers and all), "
                          "so it rests on top instead of sinking in.");
-                    if (p.handLift) ch |= Tr::SliderFloat("Lifted at most", &p.handLiftMax, 0.5f, 10.0f, "%.1f units");
+                    if (p.handLift) ch |= Tr::SliderFloat("Lifted at most", &p.handLiftMax, 0.5f, 15.0f, "%.1f units");   // (2.7.7r: 15 - animations put hands 10+ deep)
                     ImGuiMCP::Unindent();
                 }
                 {   // 2.7.7l
