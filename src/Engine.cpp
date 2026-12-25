@@ -1375,6 +1375,16 @@ namespace {
         struct OwnerStat { long frames = 0, balls = 0, touching = 0; float need = 0.0f; };
         std::map<RE::FormID, OwnerStat> g_ownerStat;   // 2.7.7h: whose hands were near, and how deep the animation put them
         void SceneState(RE::FormID id, bool in) { std::lock_guard lk(g_lx); if (in) g_inScene.insert(id); else g_inScene.erase(id); }
+        // 2.7.7v: every man in a scene has his skin read for hands to press and rest on - not only the one Anatomica shapes (the one
+        // being taken). His partner's hands sank into his own thighs, belly and hips: nothing of that skin was known, so nothing
+        // lifted those hands out or dented under them
+        void Touchable(RE::Actor* a) {
+            if (!a || !g_perf.handPress || !a->Is3DLoaded()) return;
+            std::lock_guard lk(g_lx);
+            auto& st = g_act[a->GetFormID()];
+            const double now = Now();
+            if (st.ok == -1 || (st.ok == 0 && now - st.scanAt > 5.0)) Scan(a, st, now);
+        }
         double g_dentAt = 0.0;
         namespace Detect { void Tick(double now); }   // 2.7.7l (below)
         void Dents(double now) {   // (g_lx held)
@@ -2570,6 +2580,7 @@ namespace {
         Prof::Lap lap(Prof::Start);
         Live::Warm(act);   // 2.7.7b
         Live::SceneState(act->GetFormID(), s.inScene);   // 2.7.7g (last tick's)
+        if (s.inScene) Live::Touchable(act);   // 2.7.7v
         if (!s.init) {   // pick up where a save left him
             s.init = true;
             s.dil = std::clamp(GetMorph(act, "AGDil", K), 0.0f, 1.0f);
