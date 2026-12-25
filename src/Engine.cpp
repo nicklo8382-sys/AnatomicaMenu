@@ -1,6 +1,7 @@
 #include <unordered_set>
 #include <set>
 #include <deque>
+#include <intrin.h>
 #include "SKSEMenuFramework.h"
 #include "Lang.h"
 #include "OStrandsLink.h"
@@ -1479,7 +1480,7 @@ namespace {
                                         if (need > 0.0f) { auto& os2 = g_ownerStat[RBk.who]; ++os2.touching; os2.need = std::max(os2.need, need); }
                                         // 2.7.7o: lifted from half the dent's depth (it took the whole dent first, and a hand put 3 deep was
                                         // lifted 0.2 - the dent can't hide the hand's own outline: the rest of it showed carved into him)
-                                        const float from = 0.5f * mx;
+                                        const float from = 0.25f * mx;   // (2.7.7p: a quarter - half still left the hand's edge a little in)
                                         if (need > from) { auto& lx = liftNeed[{RBk.who, RBk.side}]; if (need - from > lx.first) lx.first = need - from; lx.second += nw * (need - from); }
                                     }
                                 }
@@ -1886,9 +1887,61 @@ namespace {
                     if (out && nm && key) (*out)[std::string(key) + "\x1f" + nm] = v;
                 }
             };
+            // 2.7.7q: who asks RaceMenu to rebuild him - RaceMenu's UpdateModelWeight hooked (its interface's own slot, so every
+            // SKSE plugin's call through RaceMenu's interface passes here), and the asking module named from where the call came
+            // from: a mod's DLL by name; "skee64.dll" is RaceMenu itself or a Papyrus script through NiOverride
+            std::string ModuleOf(const void* a) {
+                std::uintptr_t p = reinterpret_cast<std::uintptr_t>(a) & ~static_cast<std::uintptr_t>(0xFFFF);
+                for (int i = 0; i < 2048 && p; ++i, p -= 0x10000) {
+                    const auto* b = reinterpret_cast<const std::uint8_t*>(p);
+                    if (b[0] != 'M' || b[1] != 'Z') continue;
+                    const std::int32_t lf = *reinterpret_cast<const std::int32_t*>(b + 0x3C);
+                    if (lf <= 0 || lf > 0x1000 || b[lf] != 'P' || b[lf + 1] != 'E' || b[lf + 2] || b[lf + 3]) continue;
+                    const std::uint8_t* opt = b + lf + 24;
+                    if (*reinterpret_cast<const std::uint16_t*>(opt) != 0x20B) return "?";
+                    const std::uint32_t expRva = *reinterpret_cast<const std::uint32_t*>(opt + 112);
+                    if (expRva) {
+                        const std::uint32_t nameRva = *reinterpret_cast<const std::uint32_t*>(b + expRva + 12);
+                        if (nameRva) return std::string(reinterpret_cast<const char*>(b + nameRva));
+                    }
+                    return std::format("a module at {:X}", p);
+                }
+                return "?";
+            }
+            using UmwFn = void (*)(SKEE::IBodyMorphInterface*, RE::TESObjectREFR*, bool);
+            UmwFn g_umwOrig = nullptr;
+            void UmwHook(SKEE::IBodyMorphInterface* self, RE::TESObjectREFR* refr, bool immediate) {
+                if (refr && refr->IsPlayerRef()) Add("RaceMenu asked to rebuild him by", ModuleOf(_ReturnAddress()));
+                if (g_umwOrig) g_umwOrig(self, refr, immediate);
+            }
+            int VtIndexOf(const void* thunk) {   // (MSVC's call stub for a virtual function: [jmp rel32 ->] mov rax,[rcx]; jmp [rax+N])
+                const auto* c = static_cast<const std::uint8_t*>(thunk);
+                for (int hop = 0; hop < 3 && c[0] == 0xE9; ++hop) c = c + 5 + *reinterpret_cast<const std::int32_t*>(c + 1);
+                if (c[0] == 0x48 && c[1] == 0x8B && c[2] == 0x01) {
+                    if (c[3] == 0xFF && c[4] == 0x60) return c[5] / 8;
+                    if (c[3] == 0xFF && c[4] == 0xA0) return *reinterpret_cast<const std::int32_t*>(c + 5) / 8;
+                }
+                return -1;
+            }
+            void HookUmw() {
+                static bool tried = false;
+                if (tried || !g_morph) return;
+                tried = true;
+                auto pmf = &SKEE::IBodyMorphInterface::UpdateModelWeight;
+                void* raw = nullptr;
+                std::memcpy(&raw, &pmf, sizeof(raw));
+                const int idx = raw ? VtIndexOf(raw) : -1;
+                if (idx < 4 || idx > 60) { logger::info("Anatomica detect everything: RaceMenu's rebuild call could not be watched (slot {})", idx); return; }
+                void** vt = *reinterpret_cast<void***>(g_morph);
+                g_umwOrig = reinterpret_cast<UmwFn>(vt[idx]);
+                void* mine = reinterpret_cast<void*>(&UmwHook);
+                REL::safe_write(reinterpret_cast<std::uintptr_t>(&vt[idx]), &mine, sizeof(mine));
+                logger::info("Anatomica detect everything: watching RaceMenu's rebuild call (slot {}, {})", idx, ModuleOf(g_umwOrig));
+            }
             void Start() {
                 auto* pc = RE::PlayerCharacter::GetSingleton();
                 if (!pc || !pc->Is3DLoaded()) { state = "the player isn't loaded"; return; }
+                HookUmw();   // 2.7.7q
                 static bool sinks = false;
                 if (!sinks) {
                     sinks = true;
