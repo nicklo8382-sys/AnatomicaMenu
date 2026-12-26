@@ -1323,6 +1323,9 @@ namespace {
             RE::NiPointer<RE::NiAVObject> hand[2]; RE::NiPoint3 cur[2], applied[2];
             // 2.7.7u: the hand itself turned at the wrist so its palm lies along his skin (a world turn, as axis x angle, eased)
             RE::NiPointer<RE::NiAVObject> wrist[2]; RE::NiPoint3 rot[2], rotApplied[2];
+            // 2.7.7z: what was written into each bone (and the pose under it), so a second call in the same frame (the late hook below)
+            // builds on the animation's pose, not on its own lift again
+            RE::NiPoint3 wroteT[2], baseT[2]; RE::NiMatrix3 wroteR[2], baseR[2]; bool haveT[2]{}, haveR[2]{};
         };
         RE::NiMatrix3 AxisAngleM(const RE::NiPoint3& v) {   // 2.7.7u: (Rodrigues: a turn of |v| about v)
             RE::NiMatrix3 m;
@@ -1351,7 +1354,14 @@ namespace {
                 if (!h || !h->parent || L.cur[sd].SqrLength() < 1e-6f) continue;
                 const RE::NiTransform& pw = h->parent->world;
                 if (pw.scale < 1e-4f) continue;
-                h->local.translate += (pw.rotate.Transpose() * L.cur[sd]) * (1.0f / pw.scale);
+                {   // 2.7.7z: on the animation's pose (this call may come twice a frame - once after the pose is made, once just before
+                    // he is drawn: the animation wrote the arm again after the first, and the lift never showed)
+                    const RE::NiPoint3 now = h->local.translate;
+                    const bool mine = L.haveT[sd] && (now - L.wroteT[sd]).SqrLength() < 1e-8f;
+                    const RE::NiPoint3 base = mine ? L.baseT[sd] : now;
+                    h->local.translate = base + (pw.rotate.Transpose() * L.cur[sd]) * (1.0f / pw.scale);
+                    L.baseT[sd] = base; L.wroteT[sd] = h->local.translate; L.haveT[sd] = true;
+                }
                 // 2.7.7i: and its place (and its fingers') worked out now - this frame's were already worked out by the time the pose
                 // is done, and the next pose put the hand back, so the lift never showed (the log: lifted the full 10 units, every
                 // frame, and the hand still through his butt). As the schlong guide does
@@ -1364,7 +1374,14 @@ namespace {
                 auto* w = L.wrist[sd].get();
                 if (!w || !w->parent || L.rot[sd].SqrLength() < 1e-8f) continue;
                 const RE::NiMatrix3& P = w->parent->world.rotate;
-                w->local.rotate = P.Transpose() * AxisAngleM(L.rot[sd]) * P * w->local.rotate;
+                {   // 2.7.7z: (as above)
+                    const RE::NiMatrix3 now = w->local.rotate;
+                    bool mine = L.haveR[sd];
+                    for (int r = 0; r < 3 && mine; ++r) for (int c2 = 0; c2 < 3; ++c2) if (std::abs(now.entry[r][c2] - L.wroteR[sd].entry[r][c2]) > 1e-5f) { mine = false; break; }
+                    const RE::NiMatrix3 base = mine ? L.baseR[sd] : now;
+                    w->local.rotate = P.Transpose() * AxisAngleM(L.rot[sd]) * P * base;
+                    L.baseR[sd] = base; L.wroteR[sd] = w->local.rotate; L.haveR[sd] = true;
+                }
                 RE::NiUpdateData ud{};
                 w->Update(ud);
                 L.rotApplied[sd] = L.rot[sd];
@@ -3950,7 +3967,25 @@ namespace {
 namespace Engine {
     // the fit outline over the game (During sex page > Show the fit outline)
 
-    void Install() { std::thread(Loop).detach(); AnimHook::Install(); }
+    // 2.7.7z: the hands' lift put on again late in the frame - in his face's own update, after his whole pose is final (as DeepFit's
+    // head aim does). Put on only right after the animation, the arm was posed again afterwards and the lift never showed (the log said
+    // "lifted 6", the hand never moved)
+    struct LateHook {
+        static void Update(RE::BSFaceGenNiNode* a, RE::NiUpdateData& d, std::uint32_t x) {
+            g_orig(a, d, x);
+            if (!a || Live::g_failed) return;
+            RE::TESObjectREFR* ref = nullptr;
+            for (RE::NiAVObject* o = a; o && !ref; o = o->parent) ref = o->GetUserData();
+            if (auto* act = ref ? ref->As<RE::Actor>() : nullptr) Live::LiftHands(act);
+        }
+        static inline REL::Relocation<decltype(Update)> g_orig;
+        static void Install() {
+            REL::Relocation<std::uintptr_t> vt{ RE::VTABLE_BSFaceGenNiNode[0] };
+            g_orig = vt.write_vfunc(0x2C, Update);
+            logger::info("Anatomica live shapes: hooked faces' own update (the hands' lift put on after the pose is final)");
+        }
+    };
+    void Install() { std::thread(Loop).detach(); AnimHook::Install(); LateHook::Install(); }
     // 2.7a: a beast's schlong in his mouth - steered in through his lips and then down his throat, the way it is into him
     void GuideMouth(RE::Actor* beast, RE::Actor* bottom, const RE::NiPoint3& lips, const RE::NiPoint3& inward, const RE::NiPoint3& down, float d1, float sc) {
         if (!beast || !bottom || !Steerable(beast)) return;   // 2.7.4: horses too (PPA leaves their mouth aim short - it went in at his chin)
