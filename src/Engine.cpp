@@ -2618,6 +2618,14 @@ namespace {
             }
         }
         lap.mark(Prof::Partner);
+        // 2.7.7y: a partner whose schlong is in his MOUTH is not the one in him - a horse standing over him (he on his back, legs
+        // drawn up, the horse in his mouth) lay along his body with its long shaft through his canal's tube: taken as in him, the
+        // belly bulge was set and rewritten every frame (286 changes, 1 GB sent in a minute) and his whole body jittered
+        auto inHisMouth = [&](RE::Actor* o) {
+            auto* hd = Node(act->Get3D(false), "NPC Head [Head]");
+            if (!hd || !c.ok) return false;
+            return Fluid::InTube(o, hd->world.translate, RE::NiPoint3(0.0f, 0.0f, 1.0f), 7.0f * c.sc, -7.0f * c.sc, 7.0f * c.sc) >= 6;
+        };
         RE::Actor* partner = nullptr;
         RE::Actor* atMan = nullptr;   // the man whose tip is at his entrance
         bool atEntrance = false;   // his tip is right at the hole (an almost-full pull-out): no left-over gape yet
@@ -2626,7 +2634,7 @@ namespace {
         if (c.ok && s.lastP)
             if (auto* lp = RE::TESForm::LookupByID<RE::Actor>(s.lastP); lp && lp != act && lp->Is3DLoaded() && !Align::SchlongOff(s.lastP) &&
                 std::find(others.begin(), others.end(), lp) != others.end() && act->GetPosition().GetDistance(lp->GetPosition()) <= 90.0f &&
-                Inside(c, lp, rad) == 2)
+                Inside(c, lp, rad) == 2 && !inHisMouth(lp))
                 partner = lp;
         if (c.ok && !partner)
             for (auto* o : others) {
@@ -2634,6 +2642,7 @@ namespace {
                 if (Align::SchlongOff(o->GetFormID())) continue;   // 2.5x: a bottom whose schlong is switched off doesn't count as in him
                 const float d = act->GetPosition().GetDistance(o->GetPosition());
                 if (d > 90.0f) continue;
+                if (inHisMouth(o)) continue;   // 2.7.7y
                 Size::Cat(o);   // close enough to be his partner: ask TNG now, so his size is known when it starts
                 if (s.lastP && o->GetFormID() == s.lastP) {
                     auto* oroot = o->Get3D(false);
@@ -2663,6 +2672,7 @@ namespace {
                 if (o == act || act->GetPosition().GetDistance(o->GetPosition()) > 90.0f) continue;
                 if (Align::SchlongOff(o->GetFormID())) continue;
                 if (Fluid::InTube(o, c.h.ni(), c.a.ni(), 3.2f * c.sc, -0.3f * c.sc, 9.0f * c.sc) < 6) continue;
+                if (inHisMouth(o)) continue;   // 2.7.7y
                 best = o;
                 if (o->GetFormID() == s.lastP) break;
             }
@@ -2993,9 +3003,12 @@ namespace {
                             s.hipF += (want - s.hipF) * std::min(1.0f, dt / 0.3f);
                             const float hf = s.hipF;
                             if (hf > 0.001f) {
-                                if (seg >= 0) { bw[segAt(0)] *= 1.0f - hf; bw[segAt(1)] *= 1.0f - 0.5f * hf; }
-                                if (head >= 0) { bw[headAt(0)] *= 1.0f - hf; bw[headAt(1)] *= 1.0f - 0.3f * hf; }
-                                bw[kBelly] *= 1.0f - 0.5f * hf;
+                                // 2.7.7y: the failsafe stronger - legs drawn right up (on his back, knees to his chest) the low bulges
+                                // still pushed his folded groin skin out into a fat lip: the two lowest sections and heads almost gone,
+                                // the third half, the lower belly's rise mostly gone
+                                if (seg >= 0) { bw[segAt(0)] *= 1.0f - hf; bw[segAt(1)] *= 1.0f - 0.9f * hf; bw[segAt(2)] *= 1.0f - 0.5f * hf; }
+                                if (head >= 0) { bw[headAt(0)] *= 1.0f - hf; bw[headAt(1)] *= 1.0f - 0.85f * hf; bw[headAt(2)] *= 1.0f - 0.4f * hf; }
+                                bw[kBelly] *= 1.0f - 0.85f * hf;
                                 bw[kKnot1] *= 1.0f - 0.6f * hf;   // 2.6c: the low knot folds with it too
                             }
                         }
