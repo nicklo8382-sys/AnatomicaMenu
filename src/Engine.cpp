@@ -1269,7 +1269,7 @@ namespace {
                     static const char* kHand[2] = {"NPC L Hand [LHnd]", "NPC R Hand [RHnd]"};
                     static const char* kS[2] = {"L", "R"};
                     for (int sd = 0; sd < 2; ++sd) {
-                        if (auto* o = root->GetObjectByName(RE::BSFixedString(kHand[sd]))) { h.b.push_back({RE::NiPointer<RE::NiAVObject>(o), 1.4f, sd}); h.hand[sd] = RE::NiPointer<RE::NiAVObject>(o); }
+                        if (auto* o = root->GetObjectByName(RE::BSFixedString(kHand[sd]))) { h.b.push_back({RE::NiPointer<RE::NiAVObject>(o), 2.0f, sd}); h.hand[sd] = RE::NiPointer<RE::NiAVObject>(o); }
                         // 2.7.7m: every finger joint (their first was missed: Finger10, 20 ...), each fingertip (past its last joint) and
                         // the palm - the hand's bone is at the wrist, the joints stop short of the tips: a palm and fingertips buried in
                         // his hip were never seen (the log: "sunk in" 2.8 at most with the whole hand inside him)
@@ -1290,12 +1290,14 @@ namespace {
                         static const char* kTw[2] = {"NPC L ForearmTwist2 [LLt2]", "NPC R ForearmTwist2 [RLt2]"};
                         if (auto* fa = root->GetObjectByName(RE::BSFixedString(kArm[sd]))) h.arm[sd] = RE::NiPointer<RE::NiAVObject>(fa);
                         if (auto* tw = root->GetObjectByName(RE::BSFixedString(kTw[sd])); tw && h.hand[sd]) {
-                            h.b.push_back({RE::NiPointer<RE::NiAVObject>(tw), 1.5f, sd});
-                            h.b.push_back({h.hand[sd], 1.5f, sd, RE::NiPointer<RE::NiAVObject>(tw), 0.5f});
+                            // (2.7.7x: 2.1 - a man's wrist is about 4 units through; at 1.5 the heel of his hand and his wrist were
+                            // measured as lying on the skin while the drawn hand was still a unit or more inside it)
+                            h.b.push_back({RE::NiPointer<RE::NiAVObject>(tw), 2.1f, sd});
+                            h.b.push_back({h.hand[sd], 2.1f, sd, RE::NiPointer<RE::NiAVObject>(tw), 0.5f});
                         }
                         if (h.hand[sd] && fj[2][0]) {
-                            h.b.push_back({h.hand[sd], 1.5f, sd, RE::NiPointer<RE::NiAVObject>(fj[2][0]), 0.35f});
-                            h.b.push_back({h.hand[sd], 1.4f, sd, RE::NiPointer<RE::NiAVObject>(fj[2][0]), 0.7f});
+                            h.b.push_back({h.hand[sd], 2.0f, sd, RE::NiPointer<RE::NiAVObject>(fj[2][0]), 0.35f});   // (2.7.7x: the palm's pads - 1.5 / 1.4 were the bone's line, not the palm's skin)
+                            h.b.push_back({h.hand[sd], 1.8f, sd, RE::NiPointer<RE::NiAVObject>(fj[2][0]), 0.7f});
                         }
                     }
                     if (auto* o = root->GetObjectByName(RE::BSFixedString("NPC Pelvis [Pelv]"))) h.pelvis = RE::NiPointer<RE::NiAVObject>(o);
