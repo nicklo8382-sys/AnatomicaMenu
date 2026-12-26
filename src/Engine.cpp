@@ -1256,14 +1256,14 @@ namespace {
             RE::NiPointer<RE::NiAVObject> n2{}; float t = 0.0f;   // 2.7.7m: (a point along or past two bones - his palm, a fingertip)
             RE::NiPoint3 Pos() const { const RE::NiPoint3 a = n->world.translate; return n2 ? a + (n2->world.translate - a) * t : a; }
         };
-        struct Balls { const void* root = nullptr; double at = -100.0; std::vector<Ball> b; RE::NiPointer<RE::NiAVObject> pelvis, hand[2], arm[2], idx[2], pinky[2]; };   // (2.7.7u: idx, pinky - the first knuckles, for the palm's facing)   // (2.7.7o: arm - his forearm, the bone the lift moves)
+        struct Balls { const void* root = nullptr; double at = -100.0; std::vector<Ball> b; RE::NiPointer<RE::NiAVObject> pelvis, hand[2], arm[2], idx[2], pinky[2], upper[2]; };   // (2.7.8a: upper - the upper arm, turned at the shoulder to lift)   // (2.7.7u: idx, pinky - the first knuckles, for the palm's facing)   // (2.7.7o: arm - his forearm, the bone the lift moves)
         std::unordered_map<RE::FormID, Balls> g_balls;
         long g_dentFrames = 0, g_dentVerts = 0; float g_dentDeep = 0.0f; double g_dentUs = 0.0;
         Balls& BallsOf(RE::Actor* a, double now) {
             auto& h = g_balls[a->GetFormID()];
             auto* root = a->Get3D(false);
             if (h.root != root || now - h.at > 5.0) {
-                h.root = root; h.at = now; h.b.clear(); h.pelvis.reset(); h.arm[0].reset(); h.arm[1].reset();
+                h.root = root; h.at = now; h.b.clear(); h.pelvis.reset(); h.arm[0].reset(); h.arm[1].reset(); h.upper[0].reset(); h.upper[1].reset();
                 h.idx[0].reset(); h.idx[1].reset(); h.pinky[0].reset(); h.pinky[1].reset();
                 if (root) {
                     static const char* kHand[2] = {"NPC L Hand [LHnd]", "NPC R Hand [RHnd]"};
@@ -1289,6 +1289,8 @@ namespace {
                         static const char* kArm[2] = {"NPC L Forearm [LLar]", "NPC R Forearm [RLar]"};
                         static const char* kTw[2] = {"NPC L ForearmTwist2 [LLt2]", "NPC R ForearmTwist2 [RLt2]"};
                         if (auto* fa = root->GetObjectByName(RE::BSFixedString(kArm[sd]))) h.arm[sd] = RE::NiPointer<RE::NiAVObject>(fa);
+                        static const char* kUp[2] = {"NPC L UpperArm [LUar]", "NPC R UpperArm [RUar]"};   // 2.7.8a
+                        if (auto* ua = root->GetObjectByName(RE::BSFixedString(kUp[sd]))) h.upper[sd] = RE::NiPointer<RE::NiAVObject>(ua);
                         if (auto* tw = root->GetObjectByName(RE::BSFixedString(kTw[sd])); tw && h.hand[sd]) {
                             // (2.7.7x: 2.1 - a man's wrist is about 4 units through; at 1.5 the heel of his hand and his wrist were
                             // measured as lying on the skin while the drawn hand was still a unit or more inside it)
@@ -1326,6 +1328,9 @@ namespace {
             // 2.7.7z: what was written into each bone (and the pose under it), so a second call in the same frame (the late hook below)
             // builds on the animation's pose, not on its own lift again
             RE::NiPoint3 wroteT[2], baseT[2]; RE::NiMatrix3 wroteR[2], baseR[2]; bool haveT[2]{}, haveR[2]{};
+            // 2.7.8a: the upper arm, turned at the shoulder so the whole arm carries the lift (moving the forearm alone broke the arm at
+            // the elbow - it bent the wrong way)
+            RE::NiPointer<RE::NiAVObject> upper[2]; RE::NiMatrix3 wroteU[2], baseU[2]; bool haveU[2]{};
         };
         RE::NiMatrix3 AxisAngleM(const RE::NiPoint3& v) {   // 2.7.7u: (Rodrigues: a turn of |v| about v)
             RE::NiMatrix3 m;
@@ -1352,6 +1357,26 @@ namespace {
                 L.applied[sd] = RE::NiPoint3{};
                 auto* h = L.hand[sd].get();
                 if (!h || !h->parent || L.cur[sd].SqrLength() < 1e-6f) continue;
+                if (auto* u = L.upper[sd].get(); u && u->parent && L.wrist[sd]) {   // 2.7.8a: the arm turned at the shoulder
+                    const RE::NiPoint3 v = L.wrist[sd]->world.translate - u->world.translate;
+                    const float vl = v.Length();
+                    RE::NiPoint3 ax = v.Cross(L.cur[sd]);
+                    const float al = ax.Length();
+                    if (vl > 2.0f && al > 1e-6f) {
+                        const float ang = std::atan(L.cur[sd].Length() / vl);
+                        const RE::NiMatrix3& P = u->parent->world.rotate;
+                        const RE::NiMatrix3 now = u->local.rotate;
+                        bool mine = L.haveU[sd];
+                        for (int r = 0; r < 3 && mine; ++r) for (int c2 = 0; c2 < 3; ++c2) if (std::abs(now.entry[r][c2] - L.wroteU[sd].entry[r][c2]) > 1e-5f) { mine = false; break; }
+                        const RE::NiMatrix3 base = mine ? L.baseU[sd] : now;
+                        u->local.rotate = P.Transpose() * AxisAngleM(ax * (ang / al)) * P * base;
+                        L.baseU[sd] = base; L.wroteU[sd] = u->local.rotate; L.haveU[sd] = true;
+                        RE::NiUpdateData ud{};
+                        u->Update(ud);
+                        L.applied[sd] = L.cur[sd];
+                        continue;
+                    }
+                }
                 const RE::NiTransform& pw = h->parent->world;
                 if (pw.scale < 1e-4f) continue;
                 {   // 2.7.7z: on the animation's pose (this call may come twice a frame - once after the pose is made, once just before
@@ -1623,12 +1648,13 @@ namespace {
             }
             {   // 2.7.7f: the hands' lifts, eased (up quickly, back down a little slower)
                 const float lmax = g_perf.handLift ? std::clamp(g_perf.handLiftMax, 0.0f, 15.0f) : 0.0f;
-                const float kin = 1.0f - std::exp(-dt / 0.05f), kout = 1.0f - std::exp(-dt / 0.15f);
+                const float kin = 1.0f - std::exp(-dt / 0.12f), kout = 1.0f - std::exp(-dt / 0.3f);   // (2.7.8a: slower - the hands twitched)
                 std::lock_guard l(g_liftx);
                 for (auto& [k, v] : liftNeed) {
                     auto& L = g_lift[k.first];
                     if (!L.hand[k.second]) if (auto* o = RE::TESForm::LookupByID<RE::Actor>(k.first)) { auto& bb = BallsOf(o, now); L.hand[k.second] = bb.arm[k.second] ? bb.arm[k.second] : bb.hand[k.second]; }   // (2.7.7o: his forearm, if found)
                     if (!L.wrist[k.second]) if (auto* o = RE::TESForm::LookupByID<RE::Actor>(k.first)) L.wrist[k.second] = BallsOf(o, now).hand[k.second];   // 2.7.7u
+                    if (!L.upper[k.second]) if (auto* o = RE::TESForm::LookupByID<RE::Actor>(k.first)) L.upper[k.second] = BallsOf(o, now).upper[k.second];   // 2.7.8a
                 }
                 for (auto it = g_lift.begin(); it != g_lift.end();) {
                     auto& L = it->second;
