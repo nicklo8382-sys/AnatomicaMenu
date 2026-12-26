@@ -1257,7 +1257,8 @@ namespace {
             RE::NiPoint3 Pos() const { const RE::NiPoint3 a = n->world.translate; return n2 ? a + (n2->world.translate - a) * t : a; }
             int finger = -1; bool onHand = true;   // 2.7.8b: (which finger it is on; on the hand - turned with the wrist - or the forearm)
         };
-        struct Balls { const void* root = nullptr; double at = -100.0; std::vector<Ball> b; RE::NiPointer<RE::NiAVObject> pelvis, hand[2], arm[2], idx[2], pinky[2], upper[2], fbase[2][5], ftip[2][5]; };   // (2.7.8b: each finger's first joint and its tip)   // (2.7.8a: upper - the upper arm, turned at the shoulder to lift)   // (2.7.7u: idx, pinky - the first knuckles, for the palm's facing)   // (2.7.7o: arm - his forearm, the bone the lift moves)
+        struct Balls { const void* root = nullptr; double at = -100.0; std::vector<Ball> b; RE::NiPointer<RE::NiAVObject> pelvis, hand[2], arm[2], idx[2], pinky[2], upper[2], fbase[2][5], ftip[2][5];
+                       std::vector<RE::NiPointer<RE::NiAVObject>> gen; };   // (2.7.8d: his schlong's bones, base to tip)   // (2.7.8b: each finger's first joint and its tip)   // (2.7.8a: upper - the upper arm, turned at the shoulder to lift)   // (2.7.7u: idx, pinky - the first knuckles, for the palm's facing)   // (2.7.7o: arm - his forearm, the bone the lift moves)
         std::unordered_map<RE::FormID, Balls> g_balls;
         long g_dentFrames = 0, g_dentVerts = 0; float g_dentDeep = 0.0f; double g_dentUs = 0.0;
         Balls& BallsOf(RE::Actor* a, double now) {
@@ -1312,6 +1313,10 @@ namespace {
                         }
                     }
                     if (auto* o = root->GetObjectByName(RE::BSFixedString("NPC Pelvis [Pelv]"))) h.pelvis = RE::NiPointer<RE::NiAVObject>(o);
+                    h.gen.clear();   // 2.7.8d
+                    if (auto* o = root->GetObjectByName(RE::BSFixedString("NPC GenitalsBase [GenBase]"))) h.gen.emplace_back(o);
+                    for (int g = 1; g <= 6; ++g)
+                        if (auto* o = root->GetObjectByName(RE::BSFixedString(std::format("NPC Genitals0{} [Gen0{}]", g, g)))) h.gen.emplace_back(o);
                 }
             }
             return h;
@@ -1359,7 +1364,7 @@ namespace {
         }
         std::mutex g_liftx;
         std::unordered_map<RE::FormID, Lift> g_lift;
-        float g_liftMost = 0.0f; long g_liftFrames = 0;
+        float g_liftMost = 0.0f; long g_liftFrames = 0; long g_atSchlong = 0;   // (2.7.8d)
         void LiftHands(RE::Actor* a) {   // (the pose hook - any thread)
             if (!a || g_failed) return;
             std::unique_lock l(g_liftx, std::try_to_lock);
@@ -1504,6 +1509,17 @@ namespace {
                             for (auto& B : ob.b) {
                                 if (!B.n) continue;
                                 const RE::NiPoint3 bp = B.Pos();
+                                // 2.7.8d: a hand at his schlong (holding it, stroking it) is left as the animation has it - near his thighs and
+                                // belly it was lifted off them, fought the animation for the schlong and slid about
+                                bool atSchlong = false;
+                                for (std::size_t g = 0; g + 1 < me.gen.size() && !atSchlong; ++g) {
+                                    if (!me.gen[g] || !me.gen[g + 1]) continue;
+                                    const RE::NiPoint3 a0 = me.gen[g]->world.translate, ab = me.gen[g + 1]->world.translate - a0;
+                                    const float l2 = ab.SqrLength();
+                                    const float t = l2 > 1e-6f ? std::clamp((bp - a0).Dot(ab) / l2, 0.0f, 1.0f) : 0.0f;
+                                    if ((bp - (a0 + ab * t)).Length() < B.r + 3.5f) atSchlong = true;
+                                }
+                                if (atSchlong) { ++g_atSchlong; continue; }
                                 if (bp.GetDistance(pv) < 48.0f) {   // (2.7.7l: 32 - his waist too)
                                     // 2.7.8b: where the animation had it - the wrist's turn and the shoulder's turn taken back off exactly
                                     // (taking the hand's lift off every ball alike was wrong once the arm turned at the shoulder: a fingertip
@@ -2579,7 +2595,7 @@ namespace {
                         g_ownerStat.clear();
                     }
                     if (g_liftFrames)   // 2.7.7f
-                        logger::info("Anatomica live shapes: hands lifted onto his skin on {} frames, by {:.2f} at most", g_liftFrames, g_liftMost);
+                        logger::info("Anatomica live shapes: hands lifted onto his skin on {} frames, by {:.2f} at most ({} hand points at his schlong left as they are)", g_liftFrames, g_liftMost, g_atSchlong);
                     if (g_vChanged || g_vKept || g_fullN)
                         logger::info("Anatomica live shapes: sent - {:.1f} MB in small sends ({} vertices changed, {} more moved too little and were kept as they were), {:.1f} MB in {} whole-region sends (after a rebuild, or every 120)",
                                      g_deltaB / 1048576.0, g_vChanged, g_vKept, g_fullB / 1048576.0, g_fullN);
@@ -2587,7 +2603,7 @@ namespace {
                 g_logAt = now; g_writes = 0; g_drawn = 0; g_drawUs = 0.0; g_bytes = 0.0; g_rescans = 0; g_fallback = 0; g_smoothFrames = 0;
                 g_whyRoot = g_whyPart = g_whyVb = g_whyAge = 0; g_quickBack = 0; g_whyNames.clear(); g_early = 0; g_offThread = 0; g_prescans = 0; g_replAfterEq = g_replNoEq = g_eqEvents = 0; g_replLogged = 0; g_skipFrames = 0; g_deltaSaved = 0;
                 g_vChanged = g_vKept = 0; g_deltaB = g_fullB = 0.0; g_fullN = 0;
-                g_dentFrames = 0; g_dentVerts = 0; g_dentDeep = 0.0f; g_dentUs = 0.0; g_liftFrames = 0; g_liftMost = 0.0f;
+                g_dentFrames = 0; g_dentVerts = 0; g_dentDeep = 0.0f; g_dentUs = 0.0; g_liftFrames = 0; g_liftMost = 0.0f; g_atSchlong = 0;
             }
         }
         // 2.7.6i: right after Anatomica asks RaceMenu to rebuild a man (his shapes RaceMenu keeps: looseness, the lasting swell,
