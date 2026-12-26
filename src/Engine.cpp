@@ -1255,8 +1255,9 @@ namespace {
             RE::NiPointer<RE::NiAVObject> n; float r; int side;
             RE::NiPointer<RE::NiAVObject> n2{}; float t = 0.0f;   // 2.7.7m: (a point along or past two bones - his palm, a fingertip)
             RE::NiPoint3 Pos() const { const RE::NiPoint3 a = n->world.translate; return n2 ? a + (n2->world.translate - a) * t : a; }
+            int finger = -1; bool onHand = true;   // 2.7.8b: (which finger it is on; on the hand - turned with the wrist - or the forearm)
         };
-        struct Balls { const void* root = nullptr; double at = -100.0; std::vector<Ball> b; RE::NiPointer<RE::NiAVObject> pelvis, hand[2], arm[2], idx[2], pinky[2], upper[2]; };   // (2.7.8a: upper - the upper arm, turned at the shoulder to lift)   // (2.7.7u: idx, pinky - the first knuckles, for the palm's facing)   // (2.7.7o: arm - his forearm, the bone the lift moves)
+        struct Balls { const void* root = nullptr; double at = -100.0; std::vector<Ball> b; RE::NiPointer<RE::NiAVObject> pelvis, hand[2], arm[2], idx[2], pinky[2], upper[2], fbase[2][5], ftip[2][5]; };   // (2.7.8b: each finger's first joint and its tip)   // (2.7.8a: upper - the upper arm, turned at the shoulder to lift)   // (2.7.7u: idx, pinky - the first knuckles, for the palm's facing)   // (2.7.7o: arm - his forearm, the bone the lift moves)
         std::unordered_map<RE::FormID, Balls> g_balls;
         long g_dentFrames = 0, g_dentVerts = 0; float g_dentDeep = 0.0f; double g_dentUs = 0.0;
         Balls& BallsOf(RE::Actor* a, double now) {
@@ -1279,11 +1280,18 @@ namespace {
                                 if (auto* o = root->GetObjectByName(RE::BSFixedString(std::format("NPC {} Finger{}{} [{}F{}{}]", kS[sd], f, j, kS[sd], f, j)))) {
                                     fj[f][j] = o;
                                     h.b.push_back({RE::NiPointer<RE::NiAVObject>(o), f == 0 ? 0.6f : 0.5f, sd});
+                                    h.b.back().finger = f;   // 2.7.8b
                                 }
+                        for (int f = 0; f <= 4; ++f) {   // 2.7.8b
+                            RE::NiAVObject* fb = fj[f][0] ? fj[f][0] : fj[f][1];
+                            RE::NiAVObject* ft = fj[f][2] ? fj[f][2] : fj[f][1];
+                            h.fbase[sd][f] = RE::NiPointer<RE::NiAVObject>(fb);
+                            h.ftip[sd][f] = RE::NiPointer<RE::NiAVObject>(ft != fb ? ft : nullptr);
+                        }
                         if (fj[1][0]) h.idx[sd] = RE::NiPointer<RE::NiAVObject>(fj[1][0]);     // 2.7.7u
                         if (fj[4][0]) h.pinky[sd] = RE::NiPointer<RE::NiAVObject>(fj[4][0]);
                         for (int f = 0; f <= 4; ++f)
-                            if (fj[f][1] && fj[f][2]) h.b.push_back({RE::NiPointer<RE::NiAVObject>(fj[f][1]), 0.45f, sd, RE::NiPointer<RE::NiAVObject>(fj[f][2]), 1.9f});
+                            if (fj[f][1] && fj[f][2]) { h.b.push_back({RE::NiPointer<RE::NiAVObject>(fj[f][1]), 0.45f, sd, RE::NiPointer<RE::NiAVObject>(fj[f][2]), 1.9f}); h.b.back().finger = f; }
                         // 2.7.7o: his wrist and the end of his forearm (a palm laid flat on skin sinks at the wrist first), and the forearm
                         // itself as what the lift moves - moving the hand alone bent it at the wrist and the heel of the hand stayed in
                         static const char* kArm[2] = {"NPC L Forearm [LLar]", "NPC R Forearm [RLar]"};
@@ -1295,6 +1303,7 @@ namespace {
                             // (2.7.7x: 2.1 - a man's wrist is about 4 units through; at 1.5 the heel of his hand and his wrist were
                             // measured as lying on the skin while the drawn hand was still a unit or more inside it)
                             h.b.push_back({RE::NiPointer<RE::NiAVObject>(tw), 2.1f, sd});
+                            h.b.back().onHand = false;   // 2.7.8b (the forearm)
                             h.b.push_back({h.hand[sd], 2.1f, sd, RE::NiPointer<RE::NiAVObject>(tw), 0.5f});
                         }
                         if (h.hand[sd] && fj[2][0]) {
@@ -1331,6 +1340,11 @@ namespace {
             // 2.7.8a: the upper arm, turned at the shoulder so the whole arm carries the lift (moving the forearm alone broke the arm at
             // the elbow - it bent the wrong way)
             RE::NiPointer<RE::NiAVObject> upper[2]; RE::NiMatrix3 wroteU[2], baseU[2]; bool haveU[2]{};
+            // 2.7.8b: the turns as put on (shoulder place and turn, wrist place) - so where the animation had each ball is worked out
+            // exactly (the lift's own share taken back off); and each finger turned up out of his skin at its first joint
+            RE::NiPoint3 uS[2], uR[2], wW[2]; bool uOn[2]{};
+            RE::NiPointer<RE::NiAVObject> fing[2][5]; RE::NiPoint3 fAxis[2][5]; float fAng[2][5]{};
+            RE::NiMatrix3 wroteF[2][5], baseF[2][5]; bool haveF[2][5]{};
         };
         RE::NiMatrix3 AxisAngleM(const RE::NiPoint3& v) {   // 2.7.7u: (Rodrigues: a turn of |v| about v)
             RE::NiMatrix3 m;
@@ -1355,6 +1369,7 @@ namespace {
             auto& L = it->second;
             for (int sd = 0; sd < 2; ++sd) {
                 L.applied[sd] = RE::NiPoint3{};
+                L.uOn[sd] = false;   // 2.7.8b
                 auto* h = L.hand[sd].get();
                 if (!h || !h->parent || L.cur[sd].SqrLength() < 1e-6f) continue;
                 if (auto* u = L.upper[sd].get(); u && u->parent && L.wrist[sd]) {   // 2.7.8a: the arm turned at the shoulder
@@ -1371,6 +1386,7 @@ namespace {
                         const RE::NiMatrix3 base = mine ? L.baseU[sd] : now;
                         u->local.rotate = P.Transpose() * AxisAngleM(ax * (ang / al)) * P * base;
                         L.baseU[sd] = base; L.wroteU[sd] = u->local.rotate; L.haveU[sd] = true;
+                        L.uS[sd] = u->world.translate; L.uR[sd] = ax * (ang / al); L.uOn[sd] = true;   // 2.7.8b
                         RE::NiUpdateData ud{};
                         u->Update(ud);
                         L.applied[sd] = L.cur[sd];
@@ -1410,7 +1426,22 @@ namespace {
                 RE::NiUpdateData ud{};
                 w->Update(ud);
                 L.rotApplied[sd] = L.rot[sd];
+                L.wW[sd] = w->world.translate;   // 2.7.8b
             }
+            for (int sd = 0; sd < 2; ++sd)   // 2.7.8b: then each finger turned up out of his skin at its first joint
+                for (int f = 0; f < 5; ++f) {
+                    auto* fn = L.fing[sd][f].get();
+                    if (!fn || !fn->parent || L.fAng[sd][f] < 1e-4f) continue;
+                    const RE::NiMatrix3& P = fn->parent->world.rotate;
+                    const RE::NiMatrix3 now = fn->local.rotate;
+                    bool mine = L.haveF[sd][f];
+                    for (int r = 0; r < 3 && mine; ++r) for (int c2 = 0; c2 < 3; ++c2) if (std::abs(now.entry[r][c2] - L.wroteF[sd][f].entry[r][c2]) > 1e-5f) { mine = false; break; }
+                    const RE::NiMatrix3 base = mine ? L.baseF[sd][f] : now;
+                    fn->local.rotate = P.Transpose() * AxisAngleM(L.fAxis[sd][f] * L.fAng[sd][f]) * P * base;
+                    L.baseF[sd][f] = base; L.wroteF[sd][f] = fn->local.rotate; L.haveF[sd][f] = true;
+                    RE::NiUpdateData ud{};
+                    fn->Update(ud);
+                }
         }
         // 2.7.7g: only for a man in a scene, and never his own hands - standing after the scene, his hands by his sides reached
         // into his butt and thighs: dents every frame (2,400 vertices, 5.8 ms) and his own hands pushed 4 units out - the prints
@@ -1424,7 +1455,10 @@ namespace {
         // lifted those hands out or dented under them
         void Touchable(RE::Actor* a) {
             if (!a || !g_perf.handPress || !a->Is3DLoaded()) return;
-            std::lock_guard lk(g_lx);
+            // 2.7.8a: only if the lock is free - the hands' dents hold it in the drawing pass (~7 ms a frame), and this waited for them
+            // on the game's thread every tick: "start" took 3-6 ms a tick (up to 20) all through a scene with hands on him
+            std::unique_lock lk(g_lx, std::try_to_lock);
+            if (!lk.owns_lock()) return;
             auto& st = g_act[a->GetFormID()];
             const double now = Now();
             if (st.ok == -1 || (st.ok == 0 && now - st.scanAt > 5.0)) Scan(a, st, now);
@@ -1445,13 +1479,15 @@ namespace {
             const float mx = std::clamp(g_perf.handPressMax, 0.2f, 6.0f), soft = std::clamp(g_perf.handPressSoft, 0.0f, 4.0f);
             auto ss = [](float x) { x = std::clamp(x, 0.0f, 1.0f); return x * x * (3.0f - 2.0f * x); };
             std::map<std::pair<RE::FormID, int>, std::pair<float, RE::NiPoint3>> liftNeed;   // 2.7.7f: (most past the dent, which way)
+            struct FingerNeed { float pen[5]{ -1e9f, -1e9f, -1e9f, -1e9f, -1e9f }; RE::NiPoint3 n[5]; bool seen[5]{}; };
+            std::map<std::pair<RE::FormID, int>, FingerNeed> fingerNeed;   // 2.7.8b: each finger's deepest point as drawn now
             for (auto& [id, st] : g_act) {
                 if (st.ok != 1 || st.bufs.empty()) continue;
                 bool has = false;
                 for (auto& b : st.bufs) if (!b.dent.idx.empty()) { has = true; break; }
                 if (!has) continue;
                 auto* a = RE::TESForm::LookupByID<RE::Actor>(id);
-                struct RB { RE::NiPoint3 c, ca; float r; RE::FormID who; int side; };
+                struct RB { RE::NiPoint3 c, ca; float r; RE::FormID who; int side; int finger; };
                 std::vector<RB> reach;
                 if (g_perf.handPress && a && a->Is3DLoaded() && g_inScene.contains(id)) {
                     auto& me = BallsOf(a, now);
@@ -1461,13 +1497,24 @@ namespace {
                             if (o == a || o->GetPosition().GetDistance(a->GetPosition()) > 250.0f) continue;   // (2.7.7g: not his own)
                             auto& ob = BallsOf(o, now);
                             auto& os = g_ownerStat[o->GetFormID()]; ++os.frames;
-                            RE::NiPoint3 ap[2]{};
-                            { std::lock_guard l(g_liftx); if (auto it = g_lift.find(o->GetFormID()); it != g_lift.end()) { ap[0] = it->second.applied[0]; ap[1] = it->second.applied[1]; } }
+                            RE::NiPoint3 ap[2]{}, uS[2]{}, uR[2]{}, wW[2]{}, wR[2]{}; bool uOn[2]{};
+                            { std::lock_guard l(g_liftx); if (auto it = g_lift.find(o->GetFormID()); it != g_lift.end()) for (int q = 0; q < 2; ++q) {
+                                ap[q] = it->second.applied[q]; uS[q] = it->second.uS[q]; uR[q] = it->second.uR[q]; uOn[q] = it->second.uOn[q];
+                                wW[q] = it->second.wW[q]; wR[q] = it->second.rotApplied[q]; } }
                             for (auto& B : ob.b) {
                                 if (!B.n) continue;
                                 const RE::NiPoint3 bp = B.Pos();
                                 if (bp.GetDistance(pv) < 48.0f) {   // (2.7.7l: 32 - his waist too)
-                                    reach.push_back({bp, bp - ap[B.side], B.r, o->GetFormID(), B.side});
+                                    // 2.7.8b: where the animation had it - the wrist's turn and the shoulder's turn taken back off exactly
+                                    // (taking the hand's lift off every ball alike was wrong once the arm turned at the shoulder: a fingertip
+                                    // moves further than the wrist - the lift chased itself and his hand jittered)
+                                    RE::NiPoint3 ca = bp - ap[B.side];
+                                    if (uOn[B.side]) {
+                                        RE::NiPoint3 q2 = bp;
+                                        if (B.onHand && wR[B.side].SqrLength() > 1e-10f) q2 = wW[B.side] + AxisAngleM(wR[B.side] * -1.0f) * (q2 - wW[B.side]);
+                                        ca = uS[B.side] + AxisAngleM(uR[B.side] * -1.0f) * (q2 - uS[B.side]);
+                                    }
+                                    reach.push_back({bp, ca, B.r, o->GetFormID(), B.side, B.finger});
                                     ++os.balls;
                                 }
                             }
@@ -1634,8 +1681,15 @@ namespace {
                         float need = nearPen[bi];
                         // 2.7.7w: or what the drawn hand says - how far in it is drawn now, plus the lift already on it (along his skin's
                         // facing there): the deeper of the two
-                        if (nearDc[bi] < 1e29f && std::sqrt(nearDc[bi]) <= deepest + reach[bi].r)
-                            need = std::max(need, nearPenC[bi] + (reach[bi].c - reach[bi].ca).Dot(nearNc[bi]));
+                        // (2.7.8b: the drawn hand's depth no longer added - with the animation's place worked out exactly it only fed the
+                        // lift back into itself)
+                        if (reach[bi].finger >= 0 && nearDc[bi] < 1e29f && std::sqrt(nearDc[bi]) <= deepest + reach[bi].r) {   // 2.7.8b
+                            auto& fnd = fingerNeed[{reach[bi].who, reach[bi].side}];
+                            const int fi2 = reach[bi].finger;
+                            fnd.pen[fi2] = std::max(fnd.pen[fi2], nearPenC[bi]);
+                            if (nearPenC[bi] > 0.0f) fnd.n[fi2] += nearNc[bi] * nearPenC[bi];
+                            fnd.seen[fi2] = true;
+                        }
                         if (need > 0.0f) { auto& os2 = g_ownerStat[reach[bi].who]; ++os2.touching; os2.need = std::max(os2.need, need); }
                         if (need > from) {
                             auto& lx = liftNeed[{reach[bi].who, reach[bi].side}];
@@ -1655,6 +1709,28 @@ namespace {
                     if (!L.hand[k.second]) if (auto* o = RE::TESForm::LookupByID<RE::Actor>(k.first)) { auto& bb = BallsOf(o, now); L.hand[k.second] = bb.arm[k.second] ? bb.arm[k.second] : bb.hand[k.second]; }   // (2.7.7o: his forearm, if found)
                     if (!L.wrist[k.second]) if (auto* o = RE::TESForm::LookupByID<RE::Actor>(k.first)) L.wrist[k.second] = BallsOf(o, now).hand[k.second];   // 2.7.7u
                     if (!L.upper[k.second]) if (auto* o = RE::TESForm::LookupByID<RE::Actor>(k.first)) L.upper[k.second] = BallsOf(o, now).upper[k.second];   // 2.7.8a
+                }
+                for (auto& [k, v] : fingerNeed) {   // 2.7.8b: each finger turned up out of his skin at its first joint, a step at a time
+                    auto* o = RE::TESForm::LookupByID<RE::Actor>(k.first);
+                    if (!o) continue;
+                    auto& bb = BallsOf(o, now);
+                    auto& L = g_lift[k.first];
+                    for (int f = 0; f < 5; ++f) {
+                        if (!v.seen[f] || !bb.fbase[k.second][f] || !bb.ftip[k.second][f]) continue;
+                        L.fing[k.second][f] = bb.fbase[k.second][f];
+                        float& ang = L.fAng[k.second][f];
+                        if (v.pen[f] > 0.05f && v.n[f].SqrLength() > 1e-8f) {
+                            const RE::NiPoint3 dir = bb.ftip[k.second][f]->world.translate - bb.fbase[k.second][f]->world.translate;
+                            RE::NiPoint3 nn = v.n[f]; nn.Unitize();
+                            RE::NiPoint3 ax = dir.Cross(nn);
+                            const float al = ax.Length(), dl = dir.Length();
+                            if (al > 1e-5f && dl > 0.5f) {
+                                L.fAxis[k.second][f] = ax * (1.0f / al);
+                                ang = std::min(ang + 0.3f * std::atan(v.pen[f] / dl), 0.75f);   // (at most about 43 degrees)
+                            }
+                        } else if (v.pen[f] < 0.0f)
+                            ang = std::max(0.0f, ang - dt * 0.6f);   // (back down slowly once it is out)
+                    }
                 }
                 for (auto it = g_lift.begin(); it != g_lift.end();) {
                     auto& L = it->second;
@@ -1702,6 +1778,7 @@ namespace {
                         if (L.cur[sd].SqrLength() > 0.0f || L.applied[sd].SqrLength() > 0.0f) live = true;
                         g_liftMost = std::max(g_liftMost, L.cur[sd].Length());
                     }
+                    for (int sd = 0; sd < 2; ++sd) for (int f = 0; f < 5; ++f) if (L.fAng[sd][f] > 1e-4f) { live = true; if (!fingerNeed.contains({it->first, sd})) L.fAng[sd][f] = std::max(0.0f, L.fAng[sd][f] - dt * 0.6f); }   // 2.7.8b
                     if (live) ++g_liftFrames;
                     if (!live) it = g_lift.erase(it); else ++it;
                 }
