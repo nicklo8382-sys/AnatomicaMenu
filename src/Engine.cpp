@@ -1726,10 +1726,11 @@ namespace {
                             const float al = ax.Length(), dl = dir.Length();
                             if (al > 1e-5f && dl > 0.5f) {
                                 L.fAxis[k.second][f] = ax * (1.0f / al);
-                                ang = std::min(ang + 0.3f * std::atan(v.pen[f] / dl), 0.75f);   // (at most about 43 degrees)
+                                ang = std::min(ang + 0.3f * std::atan(v.pen[f] / dl), f == 0 ? 0.3f : 0.75f);   // (at most about 43 degrees; 2.7.8c: the thumb 17 - turned at its root it swung right out)
                             }
                         } else if (v.pen[f] < 0.0f)
-                            ang = std::max(0.0f, ang - dt * 0.6f);   // (back down slowly once it is out)
+                            ang = std::max(0.0f, ang - dt * 2.0f);   // (2.7.8c: back down quicker once it is out - moving to the next pose the turn
+                                                                      // stayed on the moving hand and the fingers stood up the wrong way)
                     }
                 }
                 for (auto it = g_lift.begin(); it != g_lift.end();) {
@@ -1778,7 +1779,7 @@ namespace {
                         if (L.cur[sd].SqrLength() > 0.0f || L.applied[sd].SqrLength() > 0.0f) live = true;
                         g_liftMost = std::max(g_liftMost, L.cur[sd].Length());
                     }
-                    for (int sd = 0; sd < 2; ++sd) for (int f = 0; f < 5; ++f) if (L.fAng[sd][f] > 1e-4f) { live = true; if (!fingerNeed.contains({it->first, sd})) L.fAng[sd][f] = std::max(0.0f, L.fAng[sd][f] - dt * 0.6f); }   // 2.7.8b
+                    for (int sd = 0; sd < 2; ++sd) for (int f = 0; f < 5; ++f) if (L.fAng[sd][f] > 1e-4f) { live = true; if (!fingerNeed.contains({it->first, sd})) L.fAng[sd][f] = std::max(0.0f, L.fAng[sd][f] - dt * 3.0f); }   // 2.7.8b (2.7.8c: quicker)
                     if (live) ++g_liftFrames;
                     if (!live) it = g_lift.erase(it); else ++it;
                 }
@@ -2744,7 +2745,9 @@ namespace {
         auto inHisMouth = [&](RE::Actor* o) {
             auto* hd = Node(act->Get3D(false), "NPC Head [Head]");
             if (!hd || !c.ok) return false;
-            return Fluid::InTube(o, hd->world.translate, RE::NiPoint3(0.0f, 0.0f, 1.0f), 7.0f * c.sc, -7.0f * c.sc, 7.0f * c.sc) >= 6;
+            // (2.7.8c: 11 round his head bone - at 7 his mouth, in front of and below the bone, was outside it: the horse in his mouth
+            // still counted as in him and the belly bulge came back)
+            return Fluid::InTube(o, hd->world.translate, RE::NiPoint3(0.0f, 0.0f, 1.0f), 11.0f * c.sc, -11.0f * c.sc, 11.0f * c.sc) >= 6;
         };
         RE::Actor* partner = nullptr;
         RE::Actor* atMan = nullptr;   // the man whose tip is at his entrance
