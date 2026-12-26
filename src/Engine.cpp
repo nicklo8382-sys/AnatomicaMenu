@@ -1435,6 +1435,11 @@ namespace {
                 // where a vertex lay within the ball's own small radius of its centre's line: a hand put 9 deep was lifted 1.6
                 std::vector<float> nearD(reach.size(), 1e30f), nearPen(reach.size(), 0.0f);
                 std::vector<RE::NiPoint3> nearN(reach.size());
+                // 2.7.7w: and the nearest skin to where the ball is DRAWN now (the lift and the wrist's turn on it) - the lift was worked
+                // out from the animation's place alone (the lift taken back off, the turn not): the turn at the wrist put the fingers
+                // further in than that read, and the hand came out "lifted 2.96" with its fingers still through his butt
+                std::vector<float> nearDc(reach.size(), 1e30f), nearPenC(reach.size(), 0.0f);
+                std::vector<RE::NiPoint3> nearNc(reach.size());
                 RE::NiPoint3 pelvisW{};
                 if (a) { auto& me = BallsOf(a, now); if (me.pelvis) pelvisW = me.pelvis->world.translate; }
                 std::map<const void*, std::vector<RE::NiPoint3>> wantOf;   // 2.7.7m: (worked out once a shape - its buffers hold the same skin)
@@ -1506,6 +1511,9 @@ namespace {
                                         const RE::NiPoint3 ca = RBk.ca - x0;
                                         const float d2 = ca.SqrLength();
                                         if (d2 < nearD[bi]) { nearD[bi] = d2; nearN[bi] = nw0; nearPen[bi] = RBk.r - ca.Dot(nw0); }
+                                        const RE::NiPoint3 cc = RBk.c - x0;   // 2.7.7w
+                                        const float d2c = cc.SqrLength();
+                                        if (d2c < nearDc[bi]) { nearDc[bi] = d2c; nearNc[bi] = nw0; nearPenC[bi] = RBk.r - cc.Dot(nw0); }
                                     }
                                     const float reachP = RBk.r + soft + mx + 2.0f;
                                     if ((RBk.c - x0).SqrLength() < reachP * reachP) pressNear = true;
@@ -1579,7 +1587,11 @@ namespace {
                     const float deepest = mx + std::clamp(g_perf.handLiftMax, 0.0f, 15.0f) + 2.0f;
                     for (std::size_t bi = 0; bi < reach.size(); ++bi) {
                         if (nearD[bi] > 1e29f || std::sqrt(nearD[bi]) > deepest + reach[bi].r) continue;
-                        const float need = nearPen[bi];
+                        float need = nearPen[bi];
+                        // 2.7.7w: or what the drawn hand says - how far in it is drawn now, plus the lift already on it (along his skin's
+                        // facing there): the deeper of the two
+                        if (nearDc[bi] < 1e29f && std::sqrt(nearDc[bi]) <= deepest + reach[bi].r)
+                            need = std::max(need, nearPenC[bi] + (reach[bi].c - reach[bi].ca).Dot(nearNc[bi]));
                         if (need > 0.0f) { auto& os2 = g_ownerStat[reach[bi].who]; ++os2.touching; os2.need = std::max(os2.need, need); }
                         if (need > from) {
                             auto& lx = liftNeed[{reach[bi].who, reach[bi].side}];
