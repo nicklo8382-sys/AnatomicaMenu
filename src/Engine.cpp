@@ -1970,7 +1970,7 @@ namespace {
             std::unordered_map<std::int64_t, std::vector<std::uint32_t>> grid;
             for (std::uint32_t i = 0; i < n; ++i) grid[cell(P[i], 0, 0, 0)].push_back(i);
             std::unordered_map<std::uint32_t, std::vector<std::pair<std::uint32_t, float>>> nbr;   // each vertex's neighbours and weights
-            auto near = [&](std::uint32_t i) -> const std::vector<std::pair<std::uint32_t, float>>& {
+            auto nbrOf = [&](std::uint32_t i) -> const std::vector<std::pair<std::uint32_t, float>>& {
                 auto [it, fresh] = nbr.try_emplace(i);
                 if (fresh)
                     for (int dx = -1; dx <= 1; ++dx) for (int dy = -1; dy <= 1; ++dy) for (int dz = -1; dz <= 1; ++dz)
@@ -1984,11 +1984,11 @@ namespace {
             };
             auto pass = [&](const std::unordered_map<std::uint32_t, RE::NiPoint3>& src) {
                 std::unordered_set<std::uint32_t> cand;
-                for (auto& [i, d] : src) for (auto& [u, w] : near(i)) cand.insert(u);
+                for (auto& [i, d] : src) for (auto& [u, w] : nbrOf(i)) cand.insert(u);
                 std::unordered_map<std::uint32_t, RE::NiPoint3> out;
                 for (auto i : cand) {
                     RE::NiPoint3 acc{}; float W = 0.0f;
-                    for (auto& [u, w] : near(i)) { W += w; if (auto f = src.find(u); f != src.end()) acc += f->second * w; }
+                    for (auto& [u, w] : nbrOf(i)) { W += w; if (auto f = src.find(u); f != src.end()) acc += f->second * w; }
                     if (W > 0.0f) out[i] = acc * (1.0f / W);
                 }
                 return out;
