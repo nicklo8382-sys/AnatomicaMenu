@@ -1382,6 +1382,12 @@ namespace {
         std::mutex g_liftx;
         std::unordered_map<RE::FormID, Lift> g_lift;
         float g_liftMost = 0.0f; long g_liftFrames = 0; long g_atSchlong = 0;   // (2.7.8d)
+        // 2.7.8k: the game's main thread (set at install). Two crashes "resource deadlock would occur" inside SMP's physics tasks
+        // (hdtsmp64) since the late lift: a face's update run from SMP's worker thread turned his partner's arm (node->Update), and
+        // SMP, updating that arm's physics from the same thread, locked its own lock twice. The late lift now only runs on the
+        // main thread; the calls skipped elsewhere are counted for the log.
+        std::thread::id g_mainTid{};
+        std::atomic<long> g_lateMain{ 0 }, g_lateOther{ 0 };
         long g_schlongBones = 0; float g_schlongNear = 1e9f;   // 2.7.8e: (the log: his schlong's bones found, the nearest hand point to its root)
         void LiftHands(RE::Actor* a) {   // (the pose hook - any thread)
             if (!a || g_failed) return;
@@ -1502,6 +1508,7 @@ namespace {
             const float mx = std::clamp(g_perf.handPressMax, 0.2f, 6.0f), soft = std::clamp(g_perf.handPressSoft, 0.0f, 4.0f);
             auto ss = [](float x) { x = std::clamp(x, 0.0f, 1.0f); return x * x * (3.0f - 2.0f * x); };
             std::map<std::pair<RE::FormID, int>, std::pair<float, RE::NiPoint3>> liftNeed;   // 2.7.7f: (most past the dent, which way)
+            std::map<std::pair<RE::FormID, int>, std::pair<float, float>> liftSum;           // 2.7.8j: (sum of each point's need, sum of its square)
             struct FingerNeed { float pen[5]{ -1e9f, -1e9f, -1e9f, -1e9f, -1e9f }; RE::NiPoint3 n[5]; bool seen[5]{}; };
             std::map<std::pair<RE::FormID, int>, FingerNeed> fingerNeed;   // 2.7.8b: each finger's deepest point as drawn now
             for (auto& [id, st] : g_act) {
@@ -1764,6 +1771,8 @@ namespace {
                             auto& lx = liftNeed[{reach[bi].who, reach[bi].side}];
                             if (need - from > lx.first) lx.first = need - from;
                             lx.second += nearN[bi] * (need - from);
+                            auto& ls = liftSum[{reach[bi].who, reach[bi].side}];
+                            ls.first += need - from; ls.second += (need - from) * (need - from);
                         }
                     }
                 }
@@ -1810,7 +1819,17 @@ namespace {
                         RE::NiPoint3 want{};
                         if (auto f = liftNeed.find({it->first, sd}); f != liftNeed.end() && lmax > 0.0f) {
                             const float dl = f->second.second.Length();
-                            if (dl > 1e-5f) want = f->second.second * (std::min(f->second.first, lmax) / dl);
+                            // 2.7.8j: not the deepest point alone - half that, half the points' depth-weighted average - and less still when
+                            // the skin under the hand faces many ways (a hand round his thigh: its points' facings cancel out, the way to lift
+                            // swung from side to side with his leg and the hand went back and forth, always at the full lift, the palm off
+                            // his skin). The fingers' own turns take what is left.
+                            float mag = f->second.first;
+                            if (auto sm = liftSum.find(f->first); sm != liftSum.end() && sm->second.first > 1e-5f) {
+                                const float avg = sm->second.second / sm->second.first;
+                                const float agree = std::clamp(dl / sm->second.first, 0.0f, 1.0f);   // 1: all one way
+                                mag = (0.5f * mag + 0.5f * avg) * Smooth(std::clamp((agree - 0.3f) / 0.5f, 0.0f, 1.0f));
+                            }
+                            if (dl > 1e-5f) want = f->second.second * (std::min(mag, lmax) / dl);
                         }
                         L.cur[sd] += (want - L.cur[sd]) * (want.SqrLength() >= L.cur[sd].SqrLength() ? kin : kout);
                         {   // 2.7.7u: the palm laid along his skin - the palm's facing (from the wrist and the first knuckles of the
@@ -1953,8 +1972,9 @@ namespace {
             std::lock_guard l(mx);
             if (auto it = done.find(m); it != done.end()) return it->second ? it->second.get() : m;
             auto soften = [](const std::string& nm) {
-                return nm.rfind("Anatomica Bulge", 0) == 0 && nm.find("Head") == std::string::npos && nm.find("Flare") == std::string::npos &&
-                       nm.find("Hook") == std::string::npos && nm.find("Knot") == std::string::npos && nm.find("Belly") == std::string::npos;
+                // (2.7.8k: the heads too - the bulge moves by fading one head out as the next fades in, and two narrow heads at half
+                // each, a few units apart, showed as two separate lumps with a dip between; widened, they overlap and read as one)
+                return nm.rfind("Anatomica Bulge", 0) == 0 && nm.find("Knot") == std::string::npos && nm.find("Belly") == std::string::npos;
             };
             bool any = false;
             for (auto& [nm, mo] : *m) if (soften(nm)) { any = true; break; }
@@ -2740,7 +2760,7 @@ namespace {
                         g_ownerStat.clear();
                     }
                     if (g_liftFrames)   // 2.7.7f
-                        logger::info("Anatomica live shapes: hands lifted onto his skin on {} frames, by {:.2f} at most ({} hand points at his schlong left as they are; his schlong's bones found {}, nearest hand point to its root {:.1f})", g_liftFrames, g_liftMost, g_atSchlong, g_schlongBones, g_schlongNear);
+                        logger::info("Anatomica live shapes: hands lifted onto his skin on {} frames, by {:.2f} at most ({} hand points at his schlong left as they are; his schlong's bones found {}, nearest hand point to its root {:.1f}; late lift on the main thread {} times, {} calls from other threads skipped)", g_liftFrames, g_liftMost, g_atSchlong, g_schlongBones, g_schlongNear, g_lateMain.exchange(0), g_lateOther.exchange(0));
                     if (g_vChanged || g_vKept || g_fullN)
                         logger::info("Anatomica live shapes: sent - {:.1f} MB in small sends ({} vertices changed, {} more moved too little and were kept as they were), {:.1f} MB in {} whole-region sends (after a rebuild, or every 120)",
                                      g_deltaB / 1048576.0, g_vChanged, g_vKept, g_fullB / 1048576.0, g_fullN);
@@ -4249,6 +4269,8 @@ namespace Engine {
         static void Update(RE::BSFaceGenNiNode* a, RE::NiUpdateData& d, std::uint32_t x) {
             g_orig(a, d, x);
             if (!a || Live::g_failed) return;
+            if (std::this_thread::get_id() != Live::g_mainTid) { ++Live::g_lateOther; return; }   // 2.7.8k
+            ++Live::g_lateMain;
             RE::TESObjectREFR* ref = nullptr;
             for (RE::NiAVObject* o = a; o && !ref; o = o->parent) ref = o->GetUserData();
             if (auto* act = ref ? ref->As<RE::Actor>() : nullptr) Live::LiftHands(act);
@@ -4260,7 +4282,7 @@ namespace Engine {
             logger::info("Anatomica live shapes: hooked faces' own update (the hands' lift put on after the pose is final)");
         }
     };
-    void Install() { std::thread(Loop).detach(); AnimHook::Install(); LateHook::Install(); }
+    void Install() { Live::g_mainTid = std::this_thread::get_id(); std::thread(Loop).detach(); AnimHook::Install(); LateHook::Install(); }
     // 2.7a: a beast's schlong in his mouth - steered in through his lips and then down his throat, the way it is into him
     void GuideMouth(RE::Actor* beast, RE::Actor* bottom, const RE::NiPoint3& lips, const RE::NiPoint3& inward, const RE::NiPoint3& down, float d1, float sc) {
         if (!beast || !bottom || !Steerable(beast)) return;   // 2.7.4: horses too (PPA leaves their mouth aim short - it went in at his chin)
