@@ -1389,6 +1389,15 @@ namespace {
         std::thread::id g_mainTid{};
         std::atomic<long> g_lateMain{ 0 }, g_lateOther{ 0 };
         long g_schlongBones = 0; float g_schlongNear = 1e9f;   // 2.7.8e: (the log: his schlong's bones found, the nearest hand point to its root)
+        // 2.7.8l: a turned bone's world (and its children's) worked out here instead of node->Update(): Update runs the game's and
+        // other mods' update code (SMP's among them) from whatever thread this is on - the "resource deadlock" crashes in SMP
+        void PropWorld(RE::NiAVObject* n, int depth = 0) {
+            if (!n || depth > 32) return;
+            if (n->parent) n->world = n->parent->world * n->local;
+            if (auto* nn = n->AsNode())
+                for (auto& ch : nn->GetChildren())
+                    if (ch) PropWorld(ch.get(), depth + 1);
+        }
         void LiftHands(RE::Actor* a) {   // (the pose hook - any thread)
             if (!a || g_failed) return;
             std::unique_lock l(g_liftx, std::try_to_lock);
@@ -1416,8 +1425,7 @@ namespace {
                         u->local.rotate = P.Transpose() * AxisAngleM(ax * (ang / al)) * P * base;
                         L.baseU[sd] = base; L.wroteU[sd] = u->local.rotate; L.haveU[sd] = true;
                         L.uS[sd] = u->world.translate; L.uR[sd] = ax * (ang / al); L.uOn[sd] = true;   // 2.7.8b
-                        RE::NiUpdateData ud{};
-                        u->Update(ud);
+                        PropWorld(u);   // (2.7.8l)
                         L.applied[sd] = L.cur[sd];
                         continue;
                     }
@@ -1435,8 +1443,7 @@ namespace {
                 // 2.7.7i: and its place (and its fingers') worked out now - this frame's were already worked out by the time the pose
                 // is done, and the next pose put the hand back, so the lift never showed (the log: lifted the full 10 units, every
                 // frame, and the hand still through his butt). As the schlong guide does
-                RE::NiUpdateData ud{};
-                h->Update(ud);
+                PropWorld(h);   // (2.7.8l)
                 L.applied[sd] = L.cur[sd];
             }
             for (int sd = 0; sd < 2; ++sd) {   // 2.7.7u: then the hand turned at the wrist (its fingers with it)
@@ -1452,8 +1459,7 @@ namespace {
                     w->local.rotate = P.Transpose() * AxisAngleM(L.rot[sd]) * P * base;
                     L.baseR[sd] = base; L.wroteR[sd] = w->local.rotate; L.haveR[sd] = true;
                 }
-                RE::NiUpdateData ud{};
-                w->Update(ud);
+                PropWorld(w);   // (2.7.8l)
                 L.rotApplied[sd] = L.rot[sd];
                 L.wW[sd] = w->world.translate;   // 2.7.8b
             }
@@ -1468,8 +1474,7 @@ namespace {
                     const RE::NiMatrix3 base = mine ? L.baseF[sd][f] : now;
                     fn->local.rotate = P.Transpose() * AxisAngleM(L.fAxis[sd][f] * L.fAng[sd][f]) * P * base;
                     L.baseF[sd][f] = base; L.wroteF[sd][f] = fn->local.rotate; L.haveF[sd][f] = true;
-                    RE::NiUpdateData ud{};
-                    fn->Update(ud);
+                    PropWorld(fn);   // (2.7.8l)
                 }
         }
         // 2.7.7g: only for a man in a scene, and never his own hands - standing after the scene, his hands by his sides reached
@@ -2760,7 +2765,7 @@ namespace {
                         g_ownerStat.clear();
                     }
                     if (g_liftFrames)   // 2.7.7f
-                        logger::info("Anatomica live shapes: hands lifted onto his skin on {} frames, by {:.2f} at most ({} hand points at his schlong left as they are; his schlong's bones found {}, nearest hand point to its root {:.1f}; late lift on the main thread {} times, {} calls from other threads skipped)", g_liftFrames, g_liftMost, g_atSchlong, g_schlongBones, g_schlongNear, g_lateMain.exchange(0), g_lateOther.exchange(0));
+                        logger::info("Anatomica live shapes: hands lifted onto his skin on {} frames, by {:.2f} at most ({} hand points at his schlong left as they are; his schlong's bones found {}, nearest hand point to its root {:.1f}; late lift on the main thread {} times, on other threads {})", g_liftFrames, g_liftMost, g_atSchlong, g_schlongBones, g_schlongNear, g_lateMain.exchange(0), g_lateOther.exchange(0));
                     if (g_vChanged || g_vKept || g_fullN)
                         logger::info("Anatomica live shapes: sent - {:.1f} MB in small sends ({} vertices changed, {} more moved too little and were kept as they were), {:.1f} MB in {} whole-region sends (after a rebuild, or every 120)",
                                      g_deltaB / 1048576.0, g_vChanged, g_vKept, g_fullB / 1048576.0, g_fullN);
@@ -4269,8 +4274,9 @@ namespace Engine {
         static void Update(RE::BSFaceGenNiNode* a, RE::NiUpdateData& d, std::uint32_t x) {
             g_orig(a, d, x);
             if (!a || Live::g_failed) return;
-            if (std::this_thread::get_id() != Live::g_mainTid) { ++Live::g_lateOther; return; }   // 2.7.8k
-            ++Live::g_lateMain;
+            // (2.7.8l: on any thread again - only on the main thread the late lift ran 10 times a minute against 9,000+ skipped, the
+            // lift was gone and his wrist sank back in; the crash is dealt with in LiftHands, which no longer calls Update)
+            if (std::this_thread::get_id() == Live::g_mainTid) ++Live::g_lateMain; else ++Live::g_lateOther;
             RE::TESObjectREFR* ref = nullptr;
             for (RE::NiAVObject* o = a; o && !ref; o = o->parent) ref = o->GetUserData();
             if (auto* act = ref ? ref->As<RE::Actor>() : nullptr) Live::LiftHands(act);
