@@ -1365,6 +1365,7 @@ namespace {
         std::mutex g_liftx;
         std::unordered_map<RE::FormID, Lift> g_lift;
         float g_liftMost = 0.0f; long g_liftFrames = 0; long g_atSchlong = 0;   // (2.7.8d)
+        long g_schlongBones = 0; float g_schlongNear = 1e9f;   // 2.7.8e: (the log: his schlong's bones found, the nearest hand point to its root)
         void LiftHands(RE::Actor* a) {   // (the pose hook - any thread)
             if (!a || g_failed) return;
             std::unique_lock l(g_liftx, std::try_to_lock);
@@ -1519,6 +1520,7 @@ namespace {
                                     const float t = l2 > 1e-6f ? std::clamp((bp - a0).Dot(ab) / l2, 0.0f, 1.0f) : 0.0f;
                                     if ((bp - (a0 + ab * t)).Length() < B.r + 3.5f) atSchlong = true;
                                 }
+                                if (!me.gen.empty() && me.gen[0]) g_schlongNear = std::min(g_schlongNear, (bp - me.gen[0]->world.translate).Length());   // 2.7.8e (log)
                                 if (atSchlong) { ++g_atSchlong; continue; }
                                 if (bp.GetDistance(pv) < 48.0f) {   // (2.7.7l: 32 - his waist too)
                                     // 2.7.8b: where the animation had it - the wrist's turn and the shoulder's turn taken back off exactly
@@ -1548,7 +1550,10 @@ namespace {
                 std::vector<float> nearDc(reach.size(), 1e30f), nearPenC(reach.size(), 0.0f);
                 std::vector<RE::NiPoint3> nearNc(reach.size());
                 RE::NiPoint3 pelvisW{};
-                if (a) { auto& me = BallsOf(a, now); if (me.pelvis) pelvisW = me.pelvis->world.translate; }
+                std::vector<RE::NiPoint3> genP;   // 2.7.8e: his schlong's bones as drawn (base to tip)
+                if (a) { auto& me = BallsOf(a, now); if (me.pelvis) pelvisW = me.pelvis->world.translate;
+                         for (auto& gb : me.gen) if (gb) genP.push_back(gb->world.translate);
+                         g_schlongBones = std::max<long>(g_schlongBones, static_cast<long>(genP.size())); }
                 std::map<const void*, std::vector<RE::NiPoint3>> wantOf;   // 2.7.7m: (worked out once a shape - its buffers hold the same skin)
                 for (auto& b : st.bufs) {
                     auto& D = b.dent;
@@ -1643,6 +1648,14 @@ namespace {
                             RE::NiPoint3 nw = A * D.n[q];
                             { const float nl = nw.Length(); if (nl < 1e-6f) continue; nw = nw * (1.0f / nl); }
                             if (nw.Dot(x - pelvisW) < 0.0f) nw = nw * -1.0f;   // (outward: away from his middle)
+                            // 2.7.8e: never round the root of his schlong - "away from his middle" points the wrong way in his groin, and
+                            // a hand there (a handjob) pulled his groin skin out towards it in a flap
+                            if (genP.size() >= 2) {
+                                bool nearRoot = false;
+                                for (std::size_t g = 0; g < std::min<std::size_t>(genP.size(), 3) && !nearRoot; ++g)
+                                    if ((x - genP[g]).Length() < 6.0f) nearRoot = true;
+                                if (nearRoot) continue;
+                            }
                             float depth = 0.0f;
                             // 2.7.7j: a ball deeper under this vertex's skin than any hand could be pressed or lifted is on the far
                             // side of him (its line through his body passes the hand): not this skin's (the log had hands "sunk in"
@@ -2595,7 +2608,7 @@ namespace {
                         g_ownerStat.clear();
                     }
                     if (g_liftFrames)   // 2.7.7f
-                        logger::info("Anatomica live shapes: hands lifted onto his skin on {} frames, by {:.2f} at most ({} hand points at his schlong left as they are)", g_liftFrames, g_liftMost, g_atSchlong);
+                        logger::info("Anatomica live shapes: hands lifted onto his skin on {} frames, by {:.2f} at most ({} hand points at his schlong left as they are; his schlong's bones found {}, nearest hand point to its root {:.1f})", g_liftFrames, g_liftMost, g_atSchlong, g_schlongBones, g_schlongNear);
                     if (g_vChanged || g_vKept || g_fullN)
                         logger::info("Anatomica live shapes: sent - {:.1f} MB in small sends ({} vertices changed, {} more moved too little and were kept as they were), {:.1f} MB in {} whole-region sends (after a rebuild, or every 120)",
                                      g_deltaB / 1048576.0, g_vChanged, g_vKept, g_fullB / 1048576.0, g_fullN);
@@ -2603,7 +2616,7 @@ namespace {
                 g_logAt = now; g_writes = 0; g_drawn = 0; g_drawUs = 0.0; g_bytes = 0.0; g_rescans = 0; g_fallback = 0; g_smoothFrames = 0;
                 g_whyRoot = g_whyPart = g_whyVb = g_whyAge = 0; g_quickBack = 0; g_whyNames.clear(); g_early = 0; g_offThread = 0; g_prescans = 0; g_replAfterEq = g_replNoEq = g_eqEvents = 0; g_replLogged = 0; g_skipFrames = 0; g_deltaSaved = 0;
                 g_vChanged = g_vKept = 0; g_deltaB = g_fullB = 0.0; g_fullN = 0;
-                g_dentFrames = 0; g_dentVerts = 0; g_dentDeep = 0.0f; g_dentUs = 0.0; g_liftFrames = 0; g_liftMost = 0.0f; g_atSchlong = 0;
+                g_dentFrames = 0; g_dentVerts = 0; g_dentDeep = 0.0f; g_dentUs = 0.0; g_liftFrames = 0; g_liftMost = 0.0f; g_atSchlong = 0; g_schlongBones = 0; g_schlongNear = 1e9f;
             }
         }
         // 2.7.6i: right after Anatomica asks RaceMenu to rebuild a man (his shapes RaceMenu keeps: looseness, the lasting swell,
