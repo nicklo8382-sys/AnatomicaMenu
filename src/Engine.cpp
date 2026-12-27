@@ -720,6 +720,7 @@ namespace {
             RE::NiPointer<RE::BSGeometry> geo; RE::BSGraphics::TriShape* tri = nullptr; void* vb = nullptr;
             std::vector<std::uint8_t> base; std::uint32_t stride = 0, n = 0; bool full = false;
             const ShapeMorphs* m = nullptr; bool written = false;
+            const ShapeMorphs* mo = nullptr;   // 2.7.8i: the shapes as the .tri has them (m may be the smoothed copy) - what RaceMenu built in
             const ShapeMorphs* topoFor = nullptr; Topo t;                 // 2.7.6
             std::uint32_t nOff = 0, tOff = 0; bool hasN = false, hasT = false;   // the normal / tangent bytes (lighting)
             // 2.7.6j: what was last sent (only what changed since is sent again), and the shapes its lighting was worked out for
@@ -753,6 +754,9 @@ namespace {
             for (auto& [nm, m] : *b.m)
                 for (auto i : m.idx) if (i < b.n) { mv[i] = 1; lo = std::min<std::uint32_t>(lo, i); hi = std::max<std::uint32_t>(hi, i + 1u); }
             for (auto i : b.dent.idx) if (i < b.n) { mv[i] = 1; lo = std::min<std::uint32_t>(lo, i); hi = std::max<std::uint32_t>(hi, i + 1u); }   // 2.7.7
+            if (b.mo && b.mo != b.m)   // 2.7.8i: and the .tri's own shapes (what RaceMenu built in is taken off there)
+                for (auto& [nm, m] : *b.mo)
+                    for (auto i : m.idx) if (i < b.n) { mv[i] = 1; lo = std::min<std::uint32_t>(lo, i); hi = std::max<std::uint32_t>(hi, i + 1u); }
             if (hi <= lo) return;
             auto& T = b.t;
             bool idxOk = sp != nullptr;
@@ -977,15 +981,17 @@ namespace {
             std::vector<std::uint8_t> v(b.base.begin() + static_cast<std::ptrdiff_t>(T.lo) * b.stride, b.base.begin() + static_cast<std::ptrdiff_t>(T.hi) * b.stride);
             // 2.7.7f: RaceMenu now keeps the live values too (a rebuild by anyone - an overlay, an equip - makes the new buffer with
             // the shapes already in it, instead of one frame of him flat: the bulge flicker); what it built in is taken off here
-            Tot eff = tot;
-            for (auto& [bn, bv] : b.baked) {
-                bool f = false;
-                for (auto& [n, t] : eff) if (n == bn) { t -= bv; f = true; break; }
-                if (!f) eff.emplace_back(bn, -bv);
-            }
-            for (auto& [name, t] : eff) {
-                auto mf = b.m->find(name);
-                if (mf == b.m->end() || !std::isfinite(t)) continue;
+            // (2.7.8i: taken off with the shapes RaceMenu used - the .tri's own, not the smoothed copy: taken off with the smoothed
+            // one, RaceMenu's steep bulge stayed in the base under it and the smoothing never showed)
+            Tot eff;
+            for (auto& [bn, bv] : b.baked) eff.emplace_back("\x01" + bn, -bv);
+            for (auto& [n, t] : tot) eff.emplace_back(n, t);
+            for (auto& [name0, t] : eff) {
+                const bool orig = !name0.empty() && name0[0] == '\x01';
+                const std::string name = orig ? name0.substr(1) : name0;
+                const ShapeMorphs* src = orig && b.mo ? b.mo : b.m;
+                auto mf = src->find(name);
+                if (mf == src->end() || !std::isfinite(t)) continue;
                 const auto& m = mf->second;
                 for (std::size_t i = 0; i < m.idx.size(); ++i) {
                     if (m.idx[i] < T.lo || m.idx[i] >= T.hi) continue;
@@ -1730,7 +1736,8 @@ namespace {
                     }
                 }
                 if (g_perf.handLift) {   // 2.7.7s: the hands' lifts from their balls' nearest skin
-                    const float from = 0.35f * mx;   // (2.7.8h: 0.35 - one deep point lifted the whole hand off the rest of his skin)
+                    const float from = 0.25f * mx;   // (2.7.8i: back to 0.25 - at 0.35 his wrist sank into him again; the hand far off is left to the
+                                                     // "only over his skin" check below)
                     const float deepest = mx + std::clamp(g_perf.handLiftMax, 0.0f, 15.0f) + 2.0f;
                     for (std::size_t bi = 0; bi < reach.size(); ++bi) {
                         if (nearD[bi] > 1e29f || std::sqrt(nearD[bi]) > deepest + reach[bi].r) continue;
@@ -1788,7 +1795,7 @@ namespace {
                             const float al = ax.Length(), dl = dir.Length();
                             if (al > 1e-5f && dl > 0.5f) {
                                 L.fAxis[k.second][f] = ax * (1.0f / al);
-                                ang = std::min(ang + 0.15f * std::atan(v.pen[f] / dl), f == 0 ? 0.3f : 0.75f);   // (2.7.8h: half the step)   // (at most about 43 degrees; 2.7.8c: the thumb 17 - turned at its root it swung right out)
+                                ang = std::min(ang + (f == 0 ? 0.3f : 0.15f) * std::atan(v.pen[f] / dl), f == 0 ? 0.5f : 0.75f);   // (2.7.8i: the thumb at its old step and up to 29 degrees - it still pressed in)   // (2.7.8h: half the step)   // (at most about 43 degrees; 2.7.8c: the thumb 17 - turned at its root it swung right out)
                             }
                         } else if (v.pen[f] < -0.6f)   // (2.7.8h: and held while it rests on the skin - it went in, came out, let go and
                                                         // went in again: the hand went back and forth on his leg)
@@ -2067,6 +2074,7 @@ namespace {
                 const ShapeMorphs* m = nullptr;
                 for (auto& [n, sm] : bodies) if (n == sp->vertexCount) { m = sm; break; }
                 if (!m) return RE::BSVisit::BSVisitControl::kContinue;
+                const ShapeMorphs* mOrig = m;   // 2.7.8i
                 m = Smoothed(m, sp);   // 2.7.8h
                 const std::string gn = geo->name.c_str() ? geo->name.c_str() : "";
                 int got = 0, noRaw = 0, noVb = 0, shared = 0, bad = 0;
@@ -2103,7 +2111,7 @@ namespace {
                                 if (std::abs(bv) > 1e-5f && std::isfinite(bv)) b.baked.emplace_back(nm, bv);
                             }
                     }
-                    b.m = m;
+                    b.m = m; b.mo = mOrig;
                     {   // 2.7.7k: a rebuilt body (new buffers, same mesh) takes what was worked out for the last one - worked out again
                         // each time (the vertices written, the triangles round them, the pressable skin) it cost up to 16 ms a look, and
                         // something rebuilds his body 20-30 times a minute
