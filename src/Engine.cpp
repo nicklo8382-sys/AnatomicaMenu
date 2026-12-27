@@ -854,7 +854,8 @@ namespace {
                 if (!std::strcmp(nm, "NPC L Butt") || !std::strcmp(nm, "NPC R Butt")) { butt[k] = 1; anyButt = true; }
                 // 2.7.7l: his hips, waist, lower back and thighs too - hands hold him there far more than on his butt, and with only
                 // his butt pressable a hand on his hip was never measured (no dent, no lift: the log had it "sunk in" 2.8 at most)
-                else if (std::strstr(nm, "Pelvis") || std::strstr(nm, "Spine [Spn0]") || std::strstr(nm, "Spine1") || std::strstr(nm, "Thigh"))
+                else if (std::strstr(nm, "Pelvis") || std::strstr(nm, "Spine [Spn0]") || std::strstr(nm, "Spine1") || std::strstr(nm, "Thigh") ||
+                         std::strstr(nm, "Spine2") || std::strstr(nm, "Breast"))   // (2.7.8h: his chest and upper back too - hugs and hands on his chest)
                     butt[k] = 1;
                 if (std::strstr(nm, "Anus") || std::strstr(nm, "Genital") || std::strstr(nm, "Calf")) { anus[k] = 1; butt[k] = 0; }   // (the hole's rim: never pressed - it would part from the rim pieces)
             }
@@ -1729,10 +1730,16 @@ namespace {
                     }
                 }
                 if (g_perf.handLift) {   // 2.7.7s: the hands' lifts from their balls' nearest skin
-                    const float from = 0.25f * mx;
+                    const float from = 0.35f * mx;   // (2.7.8h: 0.35 - one deep point lifted the whole hand off the rest of his skin)
                     const float deepest = mx + std::clamp(g_perf.handLiftMax, 0.0f, 15.0f) + 2.0f;
                     for (std::size_t bi = 0; bi < reach.size(); ++bi) {
                         if (nearD[bi] > 1e29f || std::sqrt(nearD[bi]) > deepest + reach[bi].r) continue;
+                        {   // 2.7.8h: only over his skin - a hand off to the side of the nearest pressable skin (on his chest in a hug, the
+                            // skin found was his belly's, far below) read that skin's facing and was lifted and turned every which way
+                            const float along = reach[bi].r - nearPen[bi];
+                            const float lat2 = nearD[bi] - along * along;
+                            if (lat2 > (reach[bi].r + 2.5f) * (reach[bi].r + 2.5f)) continue;
+                        }
                         float need = nearPen[bi];
                         // 2.7.7w: or what the drawn hand says - how far in it is drawn now, plus the lift already on it (along his skin's
                         // facing there): the deeper of the two
@@ -1781,9 +1788,10 @@ namespace {
                             const float al = ax.Length(), dl = dir.Length();
                             if (al > 1e-5f && dl > 0.5f) {
                                 L.fAxis[k.second][f] = ax * (1.0f / al);
-                                ang = std::min(ang + 0.3f * std::atan(v.pen[f] / dl), f == 0 ? 0.3f : 0.75f);   // (at most about 43 degrees; 2.7.8c: the thumb 17 - turned at its root it swung right out)
+                                ang = std::min(ang + 0.15f * std::atan(v.pen[f] / dl), f == 0 ? 0.3f : 0.75f);   // (2.7.8h: half the step)   // (at most about 43 degrees; 2.7.8c: the thumb 17 - turned at its root it swung right out)
                             }
-                        } else if (v.pen[f] < 0.0f)
+                        } else if (v.pen[f] < -0.6f)   // (2.7.8h: and held while it rests on the skin - it went in, came out, let go and
+                                                        // went in again: the hand went back and forth on his leg)
                             ang = std::max(0.0f, ang - dt * 2.0f);   // (2.7.8c: back down quicker once it is out - moving to the next pose the turn
                                                                       // stayed on the moving hand and the fingers stood up the wrong way)
                     }
@@ -1926,6 +1934,94 @@ namespace {
             if (faults) Fail(std::format("the graphics driver refused a write ({} faults caught in one frame)", faults));
             if (auto* ti = SKSE::GetTaskInterface()) ti->AddTask([] { Early(); });   // 2.7.7d
         }
+        // 2.7.8h: the shaft's bulge sections smoothed over his skin, once per body mesh. Measured on the HIMBO body: the Seg, Big,
+        // Ridge, Bead and Tentacle sections rise by up to 3x an edge's length from one vertex to the next (a cliff - the hard
+        // edges seen with Colossal, the flared shape and the rest); the heads, knots and the lower belly are already soft (under 1).
+        // Two passes of a 3-unit average over the vertices round each one (zeros round the shape included, so it spreads onto the
+        // skin round it), then raised back towards its old height (at most 1.4x): their steepest rise falls from 2.4-3.0 to 0.8-1.2.
+        // The smoothed set is a new copy kept for the session (the old one stays as it was: the draw thread may be reading it).
+        const ShapeMorphs* Smoothed(const ShapeMorphs* m, RE::NiSkinPartition* sp) {
+            static std::mutex mx;
+            static std::unordered_map<const ShapeMorphs*, std::unique_ptr<ShapeMorphs>> done;
+            std::lock_guard l(mx);
+            if (auto it = done.find(m); it != done.end()) return it->second ? it->second.get() : m;
+            auto soften = [](const std::string& nm) {
+                return nm.rfind("Anatomica Bulge", 0) == 0 && nm.find("Head") == std::string::npos && nm.find("Flare") == std::string::npos &&
+                       nm.find("Hook") == std::string::npos && nm.find("Knot") == std::string::npos && nm.find("Belly") == std::string::npos;
+            };
+            bool any = false;
+            for (auto& [nm, mo] : *m) if (soften(nm)) { any = true; break; }
+            if (!any) { done[m] = nullptr; return m; }
+            auto* t = sp && sp->numPartitions ? sp->partitions[0].buffData : nullptr;
+            if (!t || !t->rawVertexData) return m;   // (tried again next look)
+            const auto t0 = std::chrono::steady_clock::now();
+            std::uint64_t raw = 0; std::memcpy(&raw, &sp->partitions[0].vertexDesc, 8);
+            const std::uint32_t stride = static_cast<std::uint32_t>(raw & 0xF) * 4, n = sp->vertexCount;
+            const bool full = FullPos(raw);
+            if (stride < 12 || n == 0) { done[m] = nullptr; return m; }
+            std::vector<RE::NiPoint3> P(n);
+            for (std::uint32_t i = 0; i < n; ++i) P[i] = PosAt(t->rawVertexData + static_cast<std::size_t>(i) * stride, full);
+            constexpr float R = 3.0f, R2 = R * R;
+            auto cell = [&](const RE::NiPoint3& q, int dx, int dy, int dz) {
+                const std::int64_t x = static_cast<std::int64_t>(std::floor(q.x / R)) + dx, y = static_cast<std::int64_t>(std::floor(q.y / R)) + dy,
+                                   z = static_cast<std::int64_t>(std::floor(q.z / R)) + dz;
+                return ((x & 0x1FFFFF) << 42) | ((y & 0x1FFFFF) << 21) | (z & 0x1FFFFF);
+            };
+            std::unordered_map<std::int64_t, std::vector<std::uint32_t>> grid;
+            for (std::uint32_t i = 0; i < n; ++i) grid[cell(P[i], 0, 0, 0)].push_back(i);
+            std::unordered_map<std::uint32_t, std::vector<std::pair<std::uint32_t, float>>> nbr;   // each vertex's neighbours and weights
+            auto near = [&](std::uint32_t i) -> const std::vector<std::pair<std::uint32_t, float>>& {
+                auto [it, fresh] = nbr.try_emplace(i);
+                if (fresh)
+                    for (int dx = -1; dx <= 1; ++dx) for (int dy = -1; dy <= 1; ++dy) for (int dz = -1; dz <= 1; ++dz)
+                        if (auto g = grid.find(cell(P[i], dx, dy, dz)); g != grid.end())
+                            for (auto u : g->second) {
+                                const RE::NiPoint3 d = P[u] - P[i];
+                                const float d2 = d.x * d.x + d.y * d.y + d.z * d.z;
+                                if (d2 < R2) { const float w = 1.0f - d2 / R2; it->second.emplace_back(u, w * w); }
+                            }
+                return it->second;
+            };
+            auto pass = [&](const std::unordered_map<std::uint32_t, RE::NiPoint3>& src) {
+                std::unordered_set<std::uint32_t> cand;
+                for (auto& [i, d] : src) for (auto& [u, w] : near(i)) cand.insert(u);
+                std::unordered_map<std::uint32_t, RE::NiPoint3> out;
+                for (auto i : cand) {
+                    RE::NiPoint3 acc{}; float W = 0.0f;
+                    for (auto& [u, w] : near(i)) { W += w; if (auto f = src.find(u); f != src.end()) acc += f->second * w; }
+                    if (W > 0.0f) out[i] = acc * (1.0f / W);
+                }
+                return out;
+            };
+            auto copy = std::make_unique<ShapeMorphs>(*m);
+            int nSoft = 0;
+            for (auto& [nm, mo] : *copy) {
+                if (!soften(nm) || mo.idx.empty()) continue;
+                std::unordered_map<std::uint32_t, RE::NiPoint3> src;
+                float pk = 0.0f;
+                for (std::size_t q = 0; q < mo.idx.size(); ++q)
+                    if (mo.idx[q] < n) { src[mo.idx[q]] = mo.d[q]; pk = std::max(pk, mo.d[q].Length()); }
+                if (pk <= 1e-4f) continue;
+                auto out = pass(pass(src));
+                float npk = 0.0f;
+                for (auto& [i, d] : out) npk = std::max(npk, d.Length());
+                if (npk <= 1e-4f) continue;
+                const float k = std::min(pk / npk, 1.4f);
+                std::vector<std::pair<std::uint32_t, RE::NiPoint3>> v(out.begin(), out.end());
+                std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.first < b.first; });
+                mo.idx.clear(); mo.d.clear();
+                for (auto& [i, d] : v) {
+                    const RE::NiPoint3 dd = d * k;
+                    if (dd.Length() > 1e-3f) { mo.idx.push_back(static_cast<std::uint16_t>(i)); mo.d.push_back(dd); }
+                }
+                ++nSoft;
+            }
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            logger::info("Anatomica live shapes: {} of the bulge's shaft sections smoothed over his skin ({:.0f} ms, once for this body)", nSoft, ms);
+            auto* res = copy.get();
+            done[m] = std::move(copy);
+            return res;
+        }
         // his body's shapes with Anatomica's morphs in their BODYTRI, every copy drawn over them (RaceMenu's overlays, PPA's
         // fluid, the sheen - the same vertices), and each distinct vertex buffer they draw from (each skin partition has its own)
         void Scan(RE::Actor* actor, Act& st, double now) {
@@ -1971,6 +2067,7 @@ namespace {
                 const ShapeMorphs* m = nullptr;
                 for (auto& [n, sm] : bodies) if (n == sp->vertexCount) { m = sm; break; }
                 if (!m) return RE::BSVisit::BSVisitControl::kContinue;
+                m = Smoothed(m, sp);   // 2.7.8h
                 const std::string gn = geo->name.c_str() ? geo->name.c_str() : "";
                 int got = 0, noRaw = 0, noVb = 0, shared = 0, bad = 0;
                 for (std::uint32_t pi = 0; pi < sp->numPartitions; ++pi) {
