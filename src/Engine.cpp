@@ -906,12 +906,17 @@ namespace {
                 for (int k = 0; k < 4; ++k) if (bo[k] != 0xFFFF && butt[bo[k]]) bw += w[k];
                 if (bw >= 0.03f) sel[i] = 1;
             }
+            // 2.7.8g: how far out from the pressable skin each vertex is (0 = on it, 1 / 2 = the two rings round it) - the rings were
+            // pressed in full, and at the edge of the second the skin stepped from a full dent to none: a hole (his leg by his calf)
+            std::vector<std::uint8_t> lvl(b.n, 3);
+            for (std::uint32_t i = 0; i < b.n; ++i) if (sel[i]) lvl[i] = 0;
             for (int ring = 0; ring < 2; ++ring) {
                 std::vector<char> nx(sel);
                 for (std::size_t t = 0; t + 2 < tris.size(); t += 3) {
                     const std::uint32_t a = tris[t], c = tris[t + 1], d = tris[t + 2];
                     if (sel[a] || sel[c] || sel[d]) nx[a] = nx[c] = nx[d] = 1;
                 }
+                for (std::uint32_t i = 0; i < b.n; ++i) if (nx[i] && !sel[i]) lvl[i] = static_cast<std::uint8_t>(ring + 1);
                 sel.swap(nx);
             }
             for (std::uint32_t i = 0; i < b.n; ++i) {
@@ -920,7 +925,12 @@ namespace {
                 if (!read(i, bo, w)) continue;
                 float aw = 0.0f;
                 for (int k = 0; k < 4; ++k) if (bo[k] != 0xFFFF && anus[bo[k]]) aw += w[k];
-                const float kk = 1.0f - std::clamp((aw - 0.1f) / 0.2f, 0.0f, 1.0f);   // (full below 10% rim bones, none from 30%)
+                float kk = 1.0f - std::clamp((aw - 0.1f) / 0.2f, 0.0f, 1.0f);   // (full below 10% rim bones, none from 30%)
+                {   // 2.7.8g: fading out over the edge - by how much of it hangs on the pressable bones, and over the two rings
+                    float bw2 = 0.0f;
+                    for (int k = 0; k < 4; ++k) if (bo[k] != 0xFFFF && butt[bo[k]]) bw2 += w[k];
+                    kk *= lvl[i] == 0 ? std::clamp(0.35f + bw2 * 1.3f, 0.35f, 1.0f) : (lvl[i] == 1 ? 0.25f : 0.08f);
+                }
                 if (kk <= 0.0f) continue;
                 b.dent.idx.push_back(i); b.dent.bone.push_back(bo); b.dent.w.push_back(w); b.dent.k.push_back(kk);
                 b.dent.p.push_back(PosAt(b.base.data() + static_cast<std::size_t>(i) * b.stride, b.full));
@@ -1507,9 +1517,25 @@ namespace {
                             { std::lock_guard l(g_liftx); if (auto it = g_lift.find(o->GetFormID()); it != g_lift.end()) for (int q = 0; q < 2; ++q) {
                                 ap[q] = it->second.applied[q]; uS[q] = it->second.uS[q]; uR[q] = it->second.uR[q]; uOn[q] = it->second.uOn[q];
                                 wW[q] = it->second.wW[q]; wR[q] = it->second.rotApplied[q]; } }
+                            // 2.7.8g: a hand any part of which is at his schlong is left wholly to the animation - only its points there were
+                            // left, and the rest of it (wrist, palm on his thigh) was lifted and turned: the lift moved the whole arm and
+                            // pulled the hand off his schlong, a handjob could never close
+                            bool handAt[2]{};
                             for (auto& B : ob.b) {
                                 if (!B.n) continue;
                                 const RE::NiPoint3 bp = B.Pos();
+                                for (std::size_t g = 0; g + 1 < me.gen.size() && !handAt[B.side]; ++g) {
+                                    if (!me.gen[g] || !me.gen[g + 1]) continue;
+                                    const RE::NiPoint3 a0 = me.gen[g]->world.translate, ab = me.gen[g + 1]->world.translate - a0;
+                                    const float l2 = ab.SqrLength();
+                                    const float t = l2 > 1e-6f ? std::clamp((bp - a0).Dot(ab) / l2, 0.0f, 1.0f) : 0.0f;
+                                    if ((bp - (a0 + ab * t)).Length() < B.r + 3.5f) handAt[B.side] = true;
+                                }
+                            }
+                            for (auto& B : ob.b) {
+                                if (!B.n) continue;
+                                const RE::NiPoint3 bp = B.Pos();
+                                if (handAt[B.side]) { ++g_atSchlong; continue; }   // 2.7.8g
                                 // 2.7.8d: a hand at his schlong (holding it, stroking it) is left as the animation has it - near his thighs and
                                 // belly it was lifted off them, fought the animation for the schlong and slid about
                                 bool atSchlong = false;
@@ -1788,6 +1814,7 @@ namespace {
                                         if (pl > 1e-4f) {
                                             pn = pn * (1.0f / pl);
                                             pn = AxisAngleM(L.rotApplied[sd] * -1.0f) * pn;   // (as the animation had it)
+                                            if (L.uOn[sd]) pn = AxisAngleM(L.uR[sd] * -1.0f) * pn;   // 2.7.8g: (and the shoulder's turn - left on, the palm's turn chased it: the hand jittered)
                                             RE::NiPoint3 n = f->second.second; n.Unitize();     // (his skin's outward facing there)
                                             const RE::NiPoint3 in = n * -1.0f;
                                             if (pn.Dot(in) < 0.0f) pn = pn * -1.0f;              // (whichever side of the hand faces him)
@@ -3146,7 +3173,13 @@ namespace {
                         // 2.6: legs drawn up - the skin above his groin folds, so the bottom of the bulge fades (eased, not snapped)
                         {
                             const float bend = c.ok ? HipBend(act, c) : 0.0f;
-                            const float want = dw.hipFade ? Smooth(std::clamp((bend - dw.hipFrom) / 40.0f, 0.0f, 1.0f)) : 0.0f;
+                            // 2.7.8f: the big shapes (Colossal, the long tentacle) from 20 degrees sooner - their low end is the biggest and it
+                            // pushed into the fold of his groin at bends the others pass (a ridge at 55 degrees)
+                            const bool  bigShape = seg == kBig || seg == kTent;
+                            // (2.7.8g: every shape 15 sooner and the big ones 35 - the 55-degree pose was still faded 0%, and a flared one did
+                            // the same - over a longer, softer ramp)
+                            const float from = dw.hipFrom - (bigShape ? 35.0f : 15.0f);
+                            const float want = dw.hipFade ? Smooth(std::clamp((bend - from) / 50.0f, 0.0f, 1.0f)) : 0.0f;
                             if (!test && now - s.hipLog > 15.0) {   // for tuning "Starts fading at a hip bend of"
                                 s.hipLog = now;
                                 const char* an = act->GetDisplayFullName();
@@ -3158,8 +3191,10 @@ namespace {
                                 // 2.7.7y: the failsafe stronger - legs drawn right up (on his back, knees to his chest) the low bulges
                                 // still pushed his folded groin skin out into a fat lip: the two lowest sections and heads almost gone,
                                 // the third half, the lower belly's rise mostly gone
-                                if (seg >= 0) { bw[segAt(0)] *= 1.0f - hf; bw[segAt(1)] *= 1.0f - 0.9f * hf; bw[segAt(2)] *= 1.0f - 0.5f * hf; }
-                                if (head >= 0) { bw[headAt(0)] *= 1.0f - hf; bw[headAt(1)] *= 1.0f - 0.85f * hf; bw[headAt(2)] *= 1.0f - 0.4f * hf; }
+                                // (2.7.8f: tapered over four sections, so what is left joins the bulge further in smoothly - no step where the
+                                // faded low end meets the full deep part)
+                                if (seg >= 0) { bw[segAt(0)] *= 1.0f - hf; bw[segAt(1)] *= 1.0f - 0.85f * hf; bw[segAt(2)] *= 1.0f - 0.55f * hf; bw[segAt(3)] *= 1.0f - 0.25f * hf; }
+                                if (head >= 0) { bw[headAt(0)] *= 1.0f - hf; bw[headAt(1)] *= 1.0f - 0.8f * hf; bw[headAt(2)] *= 1.0f - 0.45f * hf; bw[headAt(3)] *= 1.0f - 0.2f * hf; }
                                 bw[kBelly] *= 1.0f - 0.85f * hf;
                                 bw[kKnot1] *= 1.0f - 0.6f * hf;   // 2.6c: the low knot folds with it too
                             }
