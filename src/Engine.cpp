@@ -2047,7 +2047,11 @@ namespace {
                 std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.first < b.first; });
                 mo.idx.clear(); mo.d.clear();
                 for (auto& [i, d] : v) {
-                    const RE::NiPoint3 dd = d * k;
+                    // 2.7.8n: the smoothed shape inside, the shape as drawn at its edge - cut off at its edge (2.7.8m) the smoothed
+                    // shape ended in a step, a lip across his belly and groin; the drawn shape fades out there smoothly by itself
+                    const RE::NiPoint3 o = src.at(i);
+                    const float        w = Smooth(o.Length() / (0.35f * pk));
+                    const RE::NiPoint3 dd = o * (1.0f - w) + d * (k * w);
                     if (dd.Length() > 1e-3f) { mo.idx.push_back(static_cast<std::uint16_t>(i)); mo.d.push_back(dd); }
                 }
                 ++nSoft;
