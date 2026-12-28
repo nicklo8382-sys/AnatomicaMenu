@@ -2116,17 +2116,15 @@ namespace {
                         const std::uint32_t ni = static_cast<std::uint32_t>(pq.triangles) * 3u;
                         for (std::uint32_t t2 = 0; t2 < ni; ++t2) if (ix[t2] < n && owner[ix[t2]] == 0xFFFFFFFFu) owner[ix[t2]] = q;
                     }
-                    const RE::NiPoint3 JL = si->skinData->boneData[kL].skinToBone.Invert().translate, JR = si->skinData->boneData[kR].skinToBone.Invert().translate;
-                    const RE::NiPoint3 C{ 0.0f, 4.75f, 64.58f };
-                    Morph hl, hr;
+                    // each vertex's pelvis / thigh shares (as the buffer that draws it has them), and each hip joint: the middle of
+                    // the ring of skin its thigh and the rest share about evenly
+                    std::vector<std::array<float, 3>> wv(n, std::array<float, 3>{ 0.0f, 0.0f, 0.0f });
+                    std::vector<char> wok(n, 0);
+                    RE::NiPoint3 JL{ 0.0f, 0.0f, 0.0f }, JR{ 0.0f, 0.0f, 0.0f };
+                    float nJL = 0.0f, nJR = 0.0f;
                     for (std::uint32_t i = 0; i < n; ++i) {
                         const std::uint32_t q = owner[i];
                         if (q == 0xFFFFFFFFu) continue;
-                        const RE::NiPoint3& p = P[i];
-                        if (p.y < -3.0f || p.z < 50.0f || p.z > 88.0f) continue;
-                        const RE::NiPoint3 dc = p - C;
-                        const float crot = Smooth((std::sqrt(dc.x * dc.x + dc.y * dc.y + dc.z * dc.z) - 14.0f) / 4.0f);
-                        if (crot <= 0.0f) continue;
                         auto& pq = sp->partitions[q];
                         const std::uint8_t* src = pq.buffData ? pq.buffData->rawVertexData : nullptr;
                         if (!src) continue;
@@ -2143,8 +2141,25 @@ namespace {
                             if (bad[g] && w > 0.01f) skip = true;
                             if (static_cast<int>(g) == kP) wP += w; else if (static_cast<int>(g) == kL) wL += w; else if (static_cast<int>(g) == kR) wR += w;
                         }
-                        if (skip || tot <= 0.0f) continue;
+                        if (tot <= 0.0f) continue;
                         wP /= tot; wL /= tot; wR /= tot;
+                        wv[i] = { wP, wL, wR };
+                        wok[i] = skip ? 0 : 1;
+                        if (wL > 0.35f && wL < 0.65f) { JL += P[i]; nJL += 1.0f; }
+                        if (wR > 0.35f && wR < 0.65f) { JR += P[i]; nJR += 1.0f; }
+                    }
+                    if (nJL > 0.0f) JL = JL * (1.0f / nJL);
+                    if (nJR > 0.0f) JR = JR * (1.0f / nJR);
+                    const RE::NiPoint3 C{ 0.0f, 4.75f, 64.58f };
+                    Morph hl, hr;
+                    for (std::uint32_t i = 0; i < n && nJL > 0.0f && nJR > 0.0f; ++i) {
+                        if (!wok[i]) continue;
+                        const RE::NiPoint3& p = P[i];
+                        if (p.y < -3.0f || p.z < 50.0f || p.z > 88.0f) continue;
+                        const RE::NiPoint3 dc = p - C;
+                        const float crot = Smooth((std::sqrt(dc.x * dc.x + dc.y * dc.y + dc.z * dc.z) - 14.0f) / 4.0f);
+                        if (crot <= 0.0f) continue;
+                        const float wP = wv[i][0], wL = wv[i][1], wR = wv[i][2];
                         for (int side = 0; side < 2; ++side) {
                             const float wT = side ? wR : wL;
                             if (wT <= 0.02f || wT >= 0.98f) continue;
