@@ -2056,8 +2056,27 @@ namespace {
                 }
                 ++nSoft;
             }
+            // 2.7.8o: the bulge shows only from above his groin - below, his thighs and pelvis fold as his hips bend, and the bulge
+            // there made a lip across his groin (the seam with the schlong's piece, then the fold). Faded in from 68 to 76 units up
+            // (his groin's crease is at about 64, his navel near 80)
+            int nMasked = 0;
+            {
+                constexpr float kFrom = 68.0f, kFull = 76.0f;
+                for (auto& [nm, mo] : *copy) {
+                    if (nm.rfind("Anatomica Bulge", 0) != 0 || mo.idx.empty()) continue;
+                    std::size_t w = 0;
+                    for (std::size_t q = 0; q < mo.idx.size(); ++q) {
+                        const std::uint32_t i = mo.idx[q];
+                        const float k = i < n ? Smooth((P[i].z - kFrom) / (kFull - kFrom)) : 1.0f;
+                        const RE::NiPoint3 dd = mo.d[q] * k;
+                        if (k < 1.0f) ++nMasked;
+                        if (dd.Length() > 1e-3f) { mo.idx[w] = mo.idx[q]; mo.d[w] = dd; ++w; }
+                    }
+                    mo.idx.resize(w); mo.d.resize(w);
+                }
+            }
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            logger::info("Anatomica live shapes: {} of the bulge's shaft sections smoothed over his skin, kept within each one's own reach ({:.0f} ms, once for this body)", nSoft, ms);
+            logger::info("Anatomica live shapes: {} of the bulge's shaft sections smoothed over his skin, kept within each one's own reach; {} bulge points faded out below his groin ({:.0f} ms, once for this body)", nSoft, nMasked, ms);
             auto* res = copy.get();
             done[m] = std::move(copy);
             return res;
