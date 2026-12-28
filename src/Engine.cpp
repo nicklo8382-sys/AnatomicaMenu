@@ -2157,14 +2157,16 @@ namespace {
                         const RE::NiPoint3& p = P[i];
                         if (p.y < -3.0f || p.z < 50.0f || p.z > 88.0f) continue;
                         const RE::NiPoint3 dc = p - C;
-                        const float crot = Smooth((std::sqrt(dc.x * dc.x + dc.y * dc.y + dc.z * dc.z) - 14.0f) / 4.0f);
+                        // (2.7.8q: kept off only the schlong's piece itself - round his groin and below 71 units up; above that the fold
+                        // beside his navel is reached too: 2.7.8p left it alone, inside the 14 units)
+                        const float crot = std::max(Smooth((std::sqrt(dc.x * dc.x + dc.y * dc.y + dc.z * dc.z) - 14.0f) / 4.0f), Smooth((p.z - 71.0f) / 3.0f));
                         if (crot <= 0.0f) continue;
                         const float wP = wv[i][0], wL = wv[i][1], wR = wv[i][2];
                         for (int side = 0; side < 2; ++side) {
                             const float wT = side ? wR : wL;
                             if (wT <= 0.02f || wT >= 0.98f) continue;
                             const float share = 4.0f * wT * (1.0f - wT) * std::min(1.0f, (wP + wT) * 1.5f);
-                            const float mag = 1.2f * share * crot;
+                            const float mag = 2.5f * share * crot;   // (2.7.8q: 1.2 barely showed)
                             if (mag < 1e-3f) continue;
                             RE::NiPoint3 dir = p - (side ? JR : JL);
                             dir.y += 0.5f * std::sqrt(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);   // (out, and forward)
@@ -3503,7 +3505,7 @@ namespace {
             {   // 2.7.8p: the hip-fold correction, each leg by its own bend (live shapes only - nothing is asked of RaceMenu)
                 for (int side = 0; side < 2; ++side) {
                     const float bend = c.ok ? HipBendLeg(act, c, side == 0) : 0.0f;
-                    const float want = Smooth(std::clamp((bend - 35.0f) / 55.0f, 0.0f, 1.0f));
+                    const float want = Smooth(std::clamp((bend - 25.0f) / 50.0f, 0.0f, 1.0f));   // (2.7.8q: from 25 degrees, full at 75 - at 57 it was a third)
                     float& cur = side ? s.hipFixR : s.hipFixL;
                     const float was = cur;
                     cur += (want - cur) * std::min(1.0f, dt / 0.25f);
