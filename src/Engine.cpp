@@ -177,6 +177,18 @@ namespace {
         }
         return n ? sum / static_cast<float>(n) : 0.0f;
     }
+    // 2.7.8p: one leg's hip bend (degrees, as HipBend)
+    float HipBendLeg(RE::Actor* act, const Canal& c, bool left) {
+        auto* root = act->Get3D(false);
+        const V up = c.u * 0.586230f + c.f * -0.810145f;
+        auto* tn = NodeC(root, left ? "NPC L Thigh [LThg]" : "NPC R Thigh [RThg]");
+        auto* kn = NodeC(root, left ? "NPC L Calf [LClf]" : "NPC R Calf [RClf]");
+        if (!tn || !kn) return 0.0f;
+        V d = V(kn->world.translate) - V(tn->world.translate);
+        const float ld = Len(d);
+        if (ld < 1e-3f) return 0.0f;
+        return std::acos(std::clamp(-Dot(d * (1.0f / ld), up), -1.0f, 1.0f)) * 57.29578f;
+    }
     // the same frame on the Anatomica mesh (bind pose, BodySlide units): pelvis and its axes - for the belly bulge
     const V kMeshP{0.0f, 0.0f, 68.9113f}, kMeshX{1.0f, 0.0f, 0.0f}, kMeshU{0.0f, -0.810145f, 0.586230f}, kMeshF{0.0f, -0.586230f, -0.810145f};
     V ToMesh(const Canal& c, const V& w) {
@@ -520,6 +532,7 @@ namespace {
         double lastPush = -100.0; float strokeT = 1.2f;   // 2.5g: when the last thrust began, the time between thrusts
         float tw = 0.0f, twWant = 0.0f; double twNext = 0.0;   // 2.5 twitching
         float bellyG = 0.0f, rndB = 0.0f, hipF = 0.0f;
+        float hipFixL = 0.0f, hipFixR = 0.0f;    // 2.7.8p: the hip-fold correction, each leg (eased)
         double hipLog = 0.0;                     // 2.6: last hip-bend log line        // 2.5f stomach: how far risen (0-1), this stroke's variation
         bool deep = false;                       // 2.5k: this scene goes super deep (rolled when a scene's bulge starts)
         float deepRolledAt = -2.0f;              // 2.5t: the setting it was rolled with (-1 = off): rolled again when it changes
@@ -1971,7 +1984,7 @@ namespace {
         // Two passes of a 3-unit average over the vertices round each one (zeros round the shape included, so it spreads onto the
         // skin round it), then raised back towards its old height (at most 1.4x): their steepest rise falls from 2.4-3.0 to 0.8-1.2.
         // The smoothed set is a new copy kept for the session (the old one stays as it was: the draw thread may be reading it).
-        const ShapeMorphs* Smoothed(const ShapeMorphs* m, RE::NiSkinPartition* sp) {
+        const ShapeMorphs* Smoothed(const ShapeMorphs* m, RE::NiSkinPartition* sp, RE::NiSkinInstance* si) {
             static std::mutex mx;
             static std::unordered_map<const ShapeMorphs*, std::unique_ptr<ShapeMorphs>> done;
             std::lock_guard l(mx);
@@ -2075,8 +2088,84 @@ namespace {
                     mo.idx.resize(w); mo.d.resize(w);
                 }
             }
+            // 2.7.8p: the hip-fold correction - where his pelvis and a thigh share the skin of his lower belly and the front of his
+            // hip, that skin collapses into a crease as the thigh comes up (legs drawn up: a fold from beside his navel down to
+            // his groin, there with live shapes off too). Two shapes, one per leg, push that skin back out from the hip joint, most
+            // where the two bones share it evenly; driven by each leg's hip bend. Kept off his groin (14 units round the schlong's
+            // opening, faded in over 4): the schlong's piece lies there and must keep matching his skin
+            int nFix = 0;
+            if (si && si->skinData && si->bones) {
+                const std::uint32_t nb = si->skinData->GetBoneCount();
+                int kP = -1, kL = -1, kR = -1;
+                std::vector<char> bad(nb, 0);
+                for (std::uint32_t k = 0; k < nb; ++k) {
+                    auto* bo = si->bones[k];
+                    const char* bn = bo && bo->name.c_str() ? bo->name.c_str() : "";
+                    if (!std::strcmp(bn, "NPC Pelvis [Pelv]")) kP = static_cast<int>(k);
+                    else if (!std::strcmp(bn, "NPC L Thigh [LThg]")) kL = static_cast<int>(k);
+                    else if (!std::strcmp(bn, "NPC R Thigh [RThg]")) kR = static_cast<int>(k);
+                    if (std::strstr(bn, "Genital") || std::strstr(bn, "Anus")) bad[k] = 1;
+                }
+                const std::uint32_t skinOff = static_cast<std::uint32_t>((raw >> 26) & 0x3C);
+                if (kP >= 0 && kL >= 0 && kR >= 0 && ((raw >> 44) & 0x40) && skinOff + 12 <= stride) {
+                    std::vector<std::uint32_t> owner(n, 0xFFFFFFFFu);
+                    for (std::uint32_t q = 0; q < sp->numPartitions; ++q) {
+                        auto& pq = sp->partitions[q];
+                        const std::uint16_t* ix = (pq.buffData && pq.buffData->rawIndexData) ? pq.buffData->rawIndexData : pq.triList;
+                        if (!ix || pq.triangles == 0) continue;
+                        const std::uint32_t ni = static_cast<std::uint32_t>(pq.triangles) * 3u;
+                        for (std::uint32_t t2 = 0; t2 < ni; ++t2) if (ix[t2] < n && owner[ix[t2]] == 0xFFFFFFFFu) owner[ix[t2]] = q;
+                    }
+                    const RE::NiPoint3 JL = si->skinData->boneData[kL].skinToBone.Invert().translate, JR = si->skinData->boneData[kR].skinToBone.Invert().translate;
+                    const RE::NiPoint3 C{ 0.0f, 4.75f, 64.58f };
+                    Morph hl, hr;
+                    for (std::uint32_t i = 0; i < n; ++i) {
+                        const std::uint32_t q = owner[i];
+                        if (q == 0xFFFFFFFFu) continue;
+                        const RE::NiPoint3& p = P[i];
+                        if (p.y < -3.0f || p.z < 50.0f || p.z > 88.0f) continue;
+                        const RE::NiPoint3 dc = p - C;
+                        const float crot = Smooth((std::sqrt(dc.x * dc.x + dc.y * dc.y + dc.z * dc.z) - 14.0f) / 4.0f);
+                        if (crot <= 0.0f) continue;
+                        auto& pq = sp->partitions[q];
+                        const std::uint8_t* src = pq.buffData ? pq.buffData->rawVertexData : nullptr;
+                        if (!src) continue;
+                        const std::uint8_t* v = src + static_cast<std::size_t>(i) * stride + skinOff;
+                        std::uint16_t hw[4]; std::memcpy(hw, v, 8);
+                        float wP = 0.0f, wL = 0.0f, wR = 0.0f, tot = 0.0f; bool skip = false;
+                        for (int k = 0; k < 4; ++k) {
+                            const float w = Half2F(hw[k]);
+                            if (!(w > 0.0f)) continue;
+                            const std::uint8_t local = v[8 + k];
+                            const std::uint32_t g = (pq.bones && local < pq.numBones) ? pq.bones[local] : 0xFFFFu;
+                            if (g >= nb) continue;
+                            tot += w;
+                            if (bad[g] && w > 0.01f) skip = true;
+                            if (static_cast<int>(g) == kP) wP += w; else if (static_cast<int>(g) == kL) wL += w; else if (static_cast<int>(g) == kR) wR += w;
+                        }
+                        if (skip || tot <= 0.0f) continue;
+                        wP /= tot; wL /= tot; wR /= tot;
+                        for (int side = 0; side < 2; ++side) {
+                            const float wT = side ? wR : wL;
+                            if (wT <= 0.02f || wT >= 0.98f) continue;
+                            const float share = 4.0f * wT * (1.0f - wT) * std::min(1.0f, (wP + wT) * 1.5f);
+                            const float mag = 1.2f * share * crot;
+                            if (mag < 1e-3f) continue;
+                            RE::NiPoint3 dir = p - (side ? JR : JL);
+                            dir.y += 0.5f * std::sqrt(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);   // (out, and forward)
+                            const float dl = std::sqrt(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
+                            if (dl < 1e-4f) continue;
+                            auto& hm = side ? hr : hl;
+                            hm.idx.push_back(static_cast<std::uint16_t>(i)); hm.d.push_back(dir * (mag / dl));
+                        }
+                    }
+                    nFix = static_cast<int>(hl.idx.size() + hr.idx.size());
+                    if (!hl.idx.empty()) (*copy)["Anatomica Bulge HipFix L"] = std::move(hl);
+                    if (!hr.idx.empty()) (*copy)["Anatomica Bulge HipFix R"] = std::move(hr);
+                }
+            }
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            logger::info("Anatomica live shapes: {} of the bulge's shaft sections smoothed over his skin, kept within each one's own reach; {} bulge points faded out below his groin ({:.0f} ms, once for this body)", nSoft, nMasked, ms);
+            logger::info("Anatomica live shapes: {} of the bulge's shaft sections smoothed over his skin, kept within each one's own reach; {} bulge points faded out below his groin; hip-fold correction on {} points ({:.0f} ms, once for this body)", nSoft, nMasked, nFix, ms);
             auto* res = copy.get();
             done[m] = std::move(copy);
             return res;
@@ -2127,7 +2216,7 @@ namespace {
                 for (auto& [n, sm] : bodies) if (n == sp->vertexCount) { m = sm; break; }
                 if (!m) return RE::BSVisit::BSVisitControl::kContinue;
                 const ShapeMorphs* mOrig = m;   // 2.7.8i
-                m = Smoothed(m, sp);   // 2.7.8h
+                m = Smoothed(m, sp, si);   // 2.7.8h
                 const std::string gn = geo->name.c_str() ? geo->name.c_str() : "";
                 int got = 0, noRaw = 0, noVb = 0, shared = 0, bad = 0;
                 for (std::uint32_t pi = 0; pi < sp->numPartitions; ++pi) {
@@ -3396,6 +3485,19 @@ namespace {
             bw[kBelly] = std::max(bw[kBelly], OStrandsLink::Belly(act->GetFormID()));   // 2.6e: full of what OStrands put in him
             for (int i = 0; i < kNB; ++i) ease(s.bulge[i], bw[i], 0.08f, bulging ? 0.25f : linger);
             // (the first time each session it is always sent: a save made mid-scene keeps the morphs it had)
+            {   // 2.7.8p: the hip-fold correction, each leg by its own bend (live shapes only - nothing is asked of RaceMenu)
+                for (int side = 0; side < 2; ++side) {
+                    const float bend = c.ok ? HipBendLeg(act, c, side == 0) : 0.0f;
+                    const float want = Smooth(std::clamp((bend - 35.0f) / 55.0f, 0.0f, 1.0f));
+                    float& cur = side ? s.hipFixR : s.hipFixL;
+                    const float was = cur;
+                    cur += (want - cur) * std::min(1.0f, dt / 0.25f);
+                    if (std::abs(cur - was) > 0.005f || (want == 0.0f && cur != 0.0f && cur < 0.01f)) {
+                        if (want == 0.0f && cur < 0.01f) cur = 0.0f;
+                        Live::Set(act, side ? "Anatomica Bulge HipFix R" : "Anatomica Bulge HipFix L", "AnatomicaDuring", cur);
+                    }
+                }
+            }
             auto send = [&](const char* morph, float v, float& sent) {
                 if (sent < -50.0f || std::abs(v - sent) > 0.02f || (std::abs(v) < 1e-4f && std::abs(sent) > 1e-4f)) {
                     const std::string_view mv(morph);   // 2.7.4b: which family changed (the timing line)
