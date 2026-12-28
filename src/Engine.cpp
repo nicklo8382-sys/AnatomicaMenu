@@ -2035,6 +2035,10 @@ namespace {
                     if (mo.idx[q] < n) { src[mo.idx[q]] = mo.d[q]; pk = std::max(pk, mo.d[q].Length()); }
                 if (pk <= 1e-4f) continue;
                 auto out = pass(pass(src));
+                // 2.7.8m: only where the bulge was drawn - smoothed past its own edge it moved skin no other piece moves with it (the
+                // schlong's piece lying over his groin: its edge showed as a dark seam with live shapes on, none with them off)
+                for (auto it2 = out.begin(); it2 != out.end();)
+                    if (!src.contains(it2->first)) it2 = out.erase(it2); else ++it2;
                 float npk = 0.0f;
                 for (auto& [i, d] : out) npk = std::max(npk, d.Length());
                 if (npk <= 1e-4f) continue;
@@ -2049,7 +2053,7 @@ namespace {
                 ++nSoft;
             }
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            logger::info("Anatomica live shapes: {} of the bulge's shaft sections smoothed over his skin ({:.0f} ms, once for this body)", nSoft, ms);
+            logger::info("Anatomica live shapes: {} of the bulge's shaft sections smoothed over his skin, kept within each one's own reach ({:.0f} ms, once for this body)", nSoft, ms);
             auto* res = copy.get();
             done[m] = std::move(copy);
             return res;
