@@ -39,6 +39,9 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+#include <map>
+#include <functional>
+#include <ctime>
 
 // ---------------------------------------------------------------------------------------------------------------
 //  The gape engine (a port of the gape script's loop to C++, see make_gape2.py):
@@ -457,6 +460,7 @@ namespace {
         }
     }
 
+    namespace PoseSave { void LoadPoses(double now); bool HasPose(std::string_view slider); float MatchNamed(RE::Actor* a, std::size_t i); std::size_t Count(); std::string SliderOf(std::size_t i); }   // 2.7.9c (below)
     namespace Live { void LiftHands(RE::Actor* a); namespace Detect { void Add(const std::string& kind, const std::string& what); } }   // (2.7.7m: Detect below)
     // the game's own call that poses an actor each frame: ours runs right after it
     struct AnimHook {
@@ -714,7 +718,7 @@ namespace {
             // kept with the save by RaceMenu)
             if ((key == "AnatomicaDuring" || key == "AnatomicaSwell") && (n == "Anatomica Ring" || n == "Anatomica Donut" || n == "Anatomica Rosebud" || n == "Anatomica Lips" || n == "Anatomica Pucker"))
                 return true;
-            return n.starts_with("Anatomica Bulge") || n.starts_with("Anatomica Fold") || n == "Anatomica Pout" || n == "Anatomica Canal" || n == "Anatomica Gape";
+            return n.starts_with("Anatomica Bulge") || n.starts_with("Anatomica Fold") || n.starts_with("Anatomica Brest") || n.starts_with("Anatomica Breast") || n.starts_with("Anatomica Chest") || n == "Anatomica Pout" || n == "Anatomica Canal" || n == "Anatomica Gape";
         }
         std::recursive_mutex g_lx;   // (the menu and the drawing pass reach these from their own threads)
 
@@ -3642,16 +3646,31 @@ namespace {
                     cur += (want - cur) * std::min(1.0f, dt / 0.25f);
                     if (std::abs(cur - was) > 0.005f || (want == 0.0f && cur != 0.0f && cur < 0.01f)) {
                         if (want == 0.0f && cur < 0.01f) cur = 0.0f;
-                        Live::Set(act, side ? "Anatomica Fold R" : "Anatomica Fold L", "AnatomicaDuring", cur);   // (2.7.9b: the sculpted shapes)
+                        if (!PoseSave::HasPose(side ? "Anatomica Fold R" : "Anatomica Fold L"))   // (2.7.9c: one with a pose file is matched by pose below)
+                            Live::Set(act, side ? "Anatomica Fold R" : "Anatomica Fold L", "AnatomicaDuring", cur);   // (2.7.9b: the sculpted shapes)
                     }
                 }
                 {
                     static std::unordered_map<RE::FormID, float> foldSent;
                     const float both = 0.5f * (s.hipFixL + s.hipFixR);
                     auto [fi, fresh] = foldSent.try_emplace(act->GetFormID(), -1.0f);
-                    if (fresh || std::abs(both - fi->second) > 0.005f || (both == 0.0f && fi->second != 0.0f)) {
+                    if (!PoseSave::HasPose("Anatomica Fold") && (fresh || std::abs(both - fi->second) > 0.005f || (both == 0.0f && fi->second != 0.0f))) {
                         Live::Set(act, "Anatomica Fold", "AnatomicaDuring", both);
                         fi->second = both;
+                    }
+                }
+                {   // 2.7.9c: the fold sliders with a pose file - each by how close his pose is to the one it was sculpted in
+                    PoseSave::LoadPoses(now);
+                    static std::unordered_map<std::string, float> poseCur;   // (actor + slider -> eased value)
+                    for (std::size_t i = 0; i < PoseSave::Count(); ++i) {
+                        const std::string sl = PoseSave::SliderOf(i);
+                        const float want = PoseSave::MatchNamed(act, i);
+                        float& cur = poseCur.try_emplace(std::format("{:08X}|{}", act->GetFormID(), sl), 0.0f).first->second;
+                        const float was = cur;
+                        cur += (want - cur) * std::min(1.0f, dt / 0.25f);
+                        if (want == 0.0f && cur < 0.01f) cur = 0.0f;
+                        if (std::abs(cur - was) > 0.005f || (cur == 0.0f && was != 0.0f))
+                            Live::Set(act, sl.c_str(), "AnatomicaDuring", cur);
                     }
                 }
             }
@@ -4720,6 +4739,245 @@ namespace Engine {
 
     int Mode() { return g_morph ? ((g_ovr && g_ovl) ? 3 : 1) : 0; }
 
+    // 2.7.9c: the pose saver - the pose of the console-selected actor (or the player) written as a pose file Outfit Studio loads
+    // (its Pose tab), for sculpting corrective shapes on the exact pose an animation puts him in. Each bone's turn is measured
+    // against the race skeleton's rest pose (read from its skeleton.nif) and written as Outfit Studio writes its own poses
+    // ("rltv", turns in degrees about x, then y, then z)
+    namespace PoseSave {
+        std::unordered_map<std::string, RE::NiMatrix3> g_rest;   // bone -> its rest turn (relative to its parent)
+        std::string g_restFrom, g_status;
+        std::recursive_mutex g_px;   // (the menu saving and the update matching both read the rest pose)
+        bool LoadRest(const std::string& rel) {
+            if (g_restFrom == rel && !g_rest.empty()) return true;
+            g_rest.clear(); g_restFrom = rel;
+            std::ifstream f("Data\\meshes\\" + rel, std::ios::binary);
+            if (!f) return false;
+            std::vector<char> b((std::istreambuf_iterator<char>(f)), {});
+            std::size_t o = 0;
+            while (o < b.size() && b[o] != '\n') ++o;
+            ++o;
+            auto need = [&](std::size_t n) { return o + n <= b.size(); };
+            auto u8 = [&]() -> std::uint32_t { return need(1) ? static_cast<std::uint8_t>(b[o++]) : 0u; };
+            auto u16 = [&]() -> std::uint32_t { std::uint16_t v = 0; if (need(2)) std::memcpy(&v, &b[o], 2); o += 2; return v; };
+            auto u32 = [&]() -> std::uint32_t { std::uint32_t v = 0; if (need(4)) std::memcpy(&v, &b[o], 4); o += 4; return v; };
+            const std::uint32_t ver = u32(); o += 1; u32(); const std::uint32_t nb = u32(); const std::uint32_t bsv = u32();
+            if (ver != 0x14020007 || bsv <= 34 || nb == 0 || nb > 100000) return false;
+            for (int k = 0; k < 3; ++k) { const std::uint32_t n = u8(); o += n; }
+            const std::uint32_t nt = u16();
+            std::vector<std::string> types;
+            for (std::uint32_t k = 0; k < nt && need(4); ++k) { const std::uint32_t n = u32(); if (!need(n)) return false; types.emplace_back(&b[o], n); o += n; }
+            std::vector<std::uint32_t> bt(nb), bs(nb);
+            for (auto& x : bt) x = u16();
+            for (auto& x : bs) x = u32();
+            const std::uint32_t ns = u32(); u32();
+            std::vector<std::string> strs;
+            for (std::uint32_t k = 0; k < ns && need(4); ++k) { const std::uint32_t n = u32(); if (!need(n)) return false; strs.emplace_back(&b[o], n); o += n; }
+            const std::uint32_t ng = u32(); o += 4ull * ng;
+            for (std::uint32_t i = 0; i < nb; ++i) {
+                const std::size_t start = o;
+                if (!need(bs[i])) return false;
+                const std::string& t = bt[i] < types.size() ? types[bt[i]] : std::string();
+                if (t == "NiNode" || t == "BSFadeNode" || t == "BSLeafAnimNode" || t == "BSTreeNode" || t == "BSMultiBoundNode") {
+                    std::size_t p = start;
+                    auto r32 = [&](std::size_t& q) { std::uint32_t v; std::memcpy(&v, &b[q], 4); q += 4; return v; };
+                    const std::int32_t ni = static_cast<std::int32_t>(r32(p));
+                    const std::uint32_t ne = r32(p); p += 4ull * ne;
+                    p += 4;   // controller
+                    p += 4;   // flags
+                    p += 12;  // translation
+                    float m[9]; std::memcpy(m, &b[p], 36);
+                    if (ni >= 0 && static_cast<std::size_t>(ni) < strs.size()) {
+                        RE::NiMatrix3 R;
+                        for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) R.entry[r][c] = m[r * 3 + c];
+                        g_rest[strs[ni]] = R;
+                    }
+                }
+                o = start + bs[i];
+            }
+            return !g_rest.empty();
+        }
+        // 2.7.9c: pose-matched corrective shapes - a pose file in PoseData named after a fold slider ("Anatomica Fold <x>.yaml",
+        // saved with the pose saver or in Outfit Studio) makes that slider fade in by how close his pose is to the one it was
+        // sculpted in: his pelvis, spine, thighs and calves compared bone by bone
+        struct PoseFile { std::string slider; std::unordered_map<std::string, std::array<float, 3>> e; };
+        std::vector<PoseFile> g_poses; double g_posesAt = -100.0;
+        RE::NiMatrix3 FromE(const std::array<float, 3>& e) {
+            constexpr float k = 0.01745329252f;
+            const float a = e[0] * k, b = e[1] * k, g = e[2] * k;
+            const float ca = std::cos(a), sa = std::sin(a), cb = std::cos(b), sb = std::sin(b), cg = std::cos(g), sg = std::sin(g);
+            RE::NiMatrix3 R;   // Rz(g) * Ry(b) * Rx(a)
+            R.entry[0][0] = cg * cb; R.entry[0][1] = cg * sb * sa - sg * ca; R.entry[0][2] = cg * sb * ca + sg * sa;
+            R.entry[1][0] = sg * cb; R.entry[1][1] = sg * sb * sa + cg * ca; R.entry[1][2] = sg * sb * ca - cg * sa;
+            R.entry[2][0] = -sb;     R.entry[2][1] = cb * sa;                R.entry[2][2] = cb * ca;
+            return R;
+        }
+        void LoadPoses(double now) {
+            if (now - g_posesAt < 10.0) return;
+            g_posesAt = now;
+            std::vector<PoseFile> got;
+            std::error_code ec;
+            const std::filesystem::path dir = "Data\\CalienteTools\\BodySlide\\PoseData";
+            for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+                const auto& pth = it->path();
+                if (Lower(pth.extension().string()) != ".yaml") continue;
+                const std::string stem = pth.stem().string();
+                {
+                    const std::string ls = Lower(stem);
+                    if (ls.rfind("anatomica fold", 0) != 0 && !(ls.rfind("anatomica ", 0) == 0 && (ls.find("breast") != std::string::npos || ls.find("brest") != std::string::npos || ls.find("chest") != std::string::npos))) continue;
+                }
+                std::ifstream f(pth);
+                if (!f) continue;
+                PoseFile pf; pf.slider = stem;
+                std::string line, bone;
+                while (std::getline(f, line)) {
+                    if (!line.empty() && line.back() == '\r') line.pop_back();
+                    const auto q1 = line.find('"');
+                    if (line.rfind("  \"", 0) == 0 && q1 != std::string::npos) {
+                        const auto q2 = line.find('"', q1 + 1);
+                        bone = q2 != std::string::npos ? line.substr(q1 + 1, q2 - q1 - 1) : std::string();
+                        continue;
+                    }
+                    if (bone.empty()) continue;
+                    for (int k = 0; k < 3; ++k) {
+                        const std::string key = std::string("    r") + "xyz"[k] + ":";
+                        if (line.rfind(key, 0) == 0) pf.e[bone][k] = std::strtof(line.c_str() + key.size(), nullptr);
+                    }
+                }
+                if (!pf.e.empty()) got.push_back(std::move(pf));
+            }
+            if (got.size() != g_poses.size()) logger::info("Anatomica pose saver: {} fold slider pose(s) found in PoseData", got.size());
+            g_poses = std::move(got);
+        }
+        bool HasPose(std::string_view slider) {
+            for (auto& p : g_poses) if (p.slider == slider) return true;
+            return false;
+        }
+        bool EnsureRest(RE::Actor* a, std::string* relOut = nullptr) {
+            std::string skel = "actors\\character\\character assets\\skeleton.nif";
+            if (auto* race = a ? a->GetRace() : nullptr) {
+                const int sx = a->GetActorBase() && a->GetActorBase()->IsFemale() ? 1 : 0;
+                if (const char* mp = race->skeletonModels[sx].GetModel(); mp && *mp) skel = mp;
+            }
+            std::string rel = Lower(skel);
+            if (rel.rfind("meshes\\", 0) == 0) rel = rel.substr(7);
+            if (relOut) *relOut = rel;
+            return LoadRest(rel);
+        }
+        // how close his pose is to the file's: 1 within 8 degrees on average, 0 from 30
+        float Match(RE::Actor* a, const PoseFile& pf) {
+            std::lock_guard lk(g_px);
+            if (!a || !a->Is3DLoaded() || !EnsureRest(a)) return 0.0f;
+            auto* root = a->Get3D(false);
+            if (!root) return 0.0f;
+            static const std::vector<std::pair<const char*, float>> kLegs = {
+                { "NPC Pelvis [Pelv]", 1.0f }, { "NPC Spine [Spn0]", 0.5f }, { "NPC Spine1 [Spn1]", 0.5f }, { "NPC Spine2 [Spn2]", 0.5f },
+                { "NPC L Thigh [LThg]", 2.0f }, { "NPC R Thigh [RThg]", 2.0f }, { "NPC L Calf [LClf]", 0.5f }, { "NPC R Calf [RClf]", 0.5f } };
+            // (a chest slider - "Breast" / "Chest" in its name: his arms and upper back decide that shape, not his legs)
+            static const std::vector<std::pair<const char*, float>> kChest = {
+                { "NPC Spine1 [Spn1]", 0.5f }, { "NPC Spine2 [Spn2]", 1.0f }, { "NPC L Clavicle [LClv]", 1.0f }, { "NPC R Clavicle [RClv]", 1.0f },
+                { "NPC L UpperArm [LUar]", 2.0f }, { "NPC R UpperArm [RUar]", 2.0f } };
+            const std::string lo = Lower(pf.slider);
+            const bool chest = lo.find("breast") != std::string::npos || lo.find("brest") != std::string::npos || lo.find("chest") != std::string::npos;
+            float sum = 0.0f, wsum = 0.0f;
+            for (auto& [bn, w] : (chest ? kChest : kLegs)) {
+                auto rt = g_rest.find(bn);
+                auto* n = root->GetObjectByName(RE::BSFixedString(bn));
+                if (rt == g_rest.end() || !n) continue;
+                std::array<float, 3> fe{ 0.0f, 0.0f, 0.0f };
+                if (auto fi = pf.e.find(bn); fi != pf.e.end()) fe = fi->second;
+                const RE::NiMatrix3 F = FromE(fe);
+                const RE::NiMatrix3& Lr = rt->second; const RE::NiMatrix3 Lp = n->local.rotate;
+                float tr = 0.0f;   // trace(E^T F), E = Lp^T Lr
+                for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) {
+                    float e = 0.0f;
+                    for (int k = 0; k < 3; ++k) e += Lp.entry[k][r] * Lr.entry[k][c];
+                    tr += e * F.entry[r][c];
+                }
+                const float ang = std::acos(std::clamp((tr - 1.0f) * 0.5f, -1.0f, 1.0f)) * 57.29578f;
+                sum += ang * w; wsum += w;
+            }
+            if (wsum <= 0.0f) return 0.0f;
+            const float d = sum / wsum;
+            const float x = std::clamp((d - 8.0f) / 22.0f, 0.0f, 1.0f);
+            return 1.0f - x * x * (3.0f - 2.0f * x);
+        }
+        float MatchNamed(RE::Actor* a, std::size_t i) { return i < g_poses.size() ? Match(a, g_poses[i]) : 0.0f; }
+        std::size_t Count() { return g_poses.size(); }
+        std::string SliderOf(std::size_t i) { return i < g_poses.size() ? g_poses[i].slider : std::string(); }
+        std::string Save() {
+            std::lock_guard lk(g_px);
+            RE::Actor* a = nullptr;
+            if (auto sel = RE::Console::GetSelectedRef(); sel && sel->Is(RE::FormType::ActorCharacter)) a = sel->As<RE::Actor>();
+            if (!a) a = RE::PlayerCharacter::GetSingleton();
+            if (!a || !a->Is3DLoaded()) return "No one to read - the actor's body is not loaded.";
+            auto* root = a->Get3D(false);
+            if (!root) return "No one to read - the actor's body is not loaded.";
+            std::string skel = "actors\\character\\character assets\\skeleton.nif";
+            if (auto* race = a->GetRace()) {
+                const int sx = a->GetActorBase() && a->GetActorBase()->IsFemale() ? 1 : 0;
+                if (const char* mp = race->skeletonModels[sx].GetModel(); mp && *mp) skel = mp;
+            }
+            std::string rel = Lower(skel);
+            if (rel.rfind("meshes\\", 0) == 0) rel = rel.substr(7);
+            if (!LoadRest(rel)) return "Could not read the rest pose from Data\\meshes\\" + rel + " (not a loose file?).";
+            std::map<std::string, std::array<float, 3>> out;
+            std::function<void(RE::NiAVObject*)> walk = [&](RE::NiAVObject* n) {
+                if (!n) return;
+                const char* nm = n->name.c_str();
+                if (nm && *nm) {
+                    if (auto it = g_rest.find(nm); it != g_rest.end()) {
+                        const RE::NiMatrix3& Lr = it->second;
+                        const RE::NiMatrix3 Lp = n->local.rotate;
+                        RE::NiMatrix3 E;   // (the turn Outfit Studio wants: posed transposed times rest)
+                        for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) {
+                            float s = 0.0f;
+                            for (int k = 0; k < 3; ++k) s += Lp.entry[k][r] * Lr.entry[k][c];
+                            E.entry[r][c] = s;
+                        }
+                        constexpr float kDeg = 57.29577951f;
+                        const float rx = std::atan2(E.entry[2][1], E.entry[2][2]) * kDeg;
+                        const float ry = std::asin(std::clamp(-E.entry[2][0], -1.0f, 1.0f)) * kDeg;
+                        const float rz = std::atan2(E.entry[1][0], E.entry[0][0]) * kDeg;
+                        out[nm] = { std::abs(rx) < 0.005f ? 0.0f : rx, std::abs(ry) < 0.005f ? 0.0f : ry, std::abs(rz) < 0.005f ? 0.0f : rz };
+                    }
+                }
+                if (auto* nn = n->AsNode())
+                    for (auto& ch : nn->GetChildren()) walk(ch.get());
+            };
+            walk(root);
+            if (out.empty()) return "None of the actor's bones matched the skeleton.";
+            std::string who = a->GetDisplayFullName() ? a->GetDisplayFullName() : "Actor";
+            const auto t = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+            std::tm tmv{}; localtime_s(&tmv, &t);
+            char ts[32]; std::strftime(ts, sizeof(ts), "%Y-%m-%d %H-%M-%S", &tmv);
+            std::string name = who + " " + ts;
+            for (auto& ch : name) if (std::strchr("\\/:*?\"<>|", ch)) ch = '_';
+            const std::filesystem::path dir = "Data\\CalienteTools\\BodySlide\\PoseData";
+            std::error_code ec; std::filesystem::create_directories(dir, ec);
+            const std::filesystem::path file = dir / (name + ".yaml");
+            std::ofstream y(file, std::ios::binary);
+            if (!y) return "Could not write " + file.string();
+            y << "type: rltv\nrotation: exyz\nname: \"" << name << "\"\ntransforms:\n";
+            for (auto& [bn, e] : out)
+                y << "  \"" << bn << "\":\n    tx: 0\n    ty: 0\n    tz: 0\n    rx: " << std::format("{:.4f}", e[0]) << "\n    ry: "
+                  << std::format("{:.4f}", e[1]) << "\n    rz: " << std::format("{:.4f}", e[2]) << "\n    s: 1\n";
+            logger::info("Anatomica pose saver: {:08X}'s pose ({} bones, rest pose from {}) written to {}", a->GetFormID(), out.size(), rel, file.string());
+            return "Saved \"" + name + ".yaml\" (" + std::to_string(out.size()) + " bones) to CalienteTools\\BodySlide\\PoseData.";
+        }
+    }
+    bool PoseSaverSection() {
+        if (!Tr::CollapsingHeader("Pose saver###anposesave")) return false;
+        Tr::TextWrapped("Saves the pose someone is in right now as a pose file for Outfit Studio, so you can sculpt fixes "
+                        "(corrective shapes) on exactly the pose an animation puts them in. It reads the actor you selected "
+                        "with the console (open the console and click them), or yourself if no one is selected. Pause the "
+                        "moment you want by opening this menu, then press Save. The file goes to CalienteTools\\BodySlide\\PoseData "
+                        "(with Mod Organizer: your overwrite folder) - in Outfit Studio open the Pose tab and load it. Only the "
+                        "bones' turns are saved, not physics movement.");
+        if (Tr::Button("Save pose")) PoseSave::g_status = PoseSave::Save();
+        if (!PoseSave::g_status.empty()) Tr::TextWrapped(PoseSave::g_status.c_str());
+        return false;
+    }
+
     PerfSettings& Perf() { return g_perf; }
     bool PerfSection() {
         auto help = [](const char* t) {
@@ -4733,7 +4991,7 @@ namespace Engine {
                 ImGuiMCP::EndTooltip();
             }
         };
-        if (!Tr::CollapsingHeader("Performance###anperf")) return false;
+        if (!Tr::CollapsingHeader("Performance###anperf")) return PoseSaverSection();   // (2.7.9c: the pose saver below it)
         bool ch = false;
         auto& p = g_perf;
         Tr::TextWrapped("How much work Anatomica does for the men around you. The men close to someone get the fast "
@@ -4885,6 +5143,7 @@ namespace Engine {
         help("AnatomicaMenu.log: how long Anatomica's update takes, how many men got fast / slow / no updates, body "
              "rebuilds and the colour pass.");
         if (Tr::Button("Performance defaults")) { p = PerfSettings{}; ch = true; }
+        PoseSaverSection();   // 2.7.9c
         return ch;
     }
 
