@@ -714,7 +714,7 @@ namespace {
             // kept with the save by RaceMenu)
             if ((key == "AnatomicaDuring" || key == "AnatomicaSwell") && (n == "Anatomica Ring" || n == "Anatomica Donut" || n == "Anatomica Rosebud" || n == "Anatomica Lips" || n == "Anatomica Pucker"))
                 return true;
-            return n.starts_with("Anatomica Bulge") || n == "Anatomica Pout" || n == "Anatomica Canal" || n == "Anatomica Gape";
+            return n.starts_with("Anatomica Bulge") || n.starts_with("Anatomica Fold") || n == "Anatomica Pout" || n == "Anatomica Canal" || n == "Anatomica Gape";
         }
         std::recursive_mutex g_lx;   // (the menu and the drawing pass reach these from their own threads)
 
@@ -1400,7 +1400,7 @@ namespace {
             out = { v.x + 2.0f * t.x, v.y + 2.0f * t.y, v.z + 2.0f * t.z };
             return std::isfinite(out.x) && std::isfinite(out.y) && std::isfinite(out.z);
         }
-        float g_hipGain = 1.0f;   // 2.7.9: the hip correction's strength (0 = off; this session - not saved yet)
+        float g_hipGain = 0.0f;   // (2.7.9b: off by default - it barely showed)   // 2.7.9: the hip correction's strength (0 = off; this session - not saved yet)
         long g_hipFrames = 0, g_hipVerts = 0; float g_hipMost = 0.0f; bool g_hipChecked = false;
         bool Inv3(const RE::NiMatrix3& m, RE::NiMatrix3& o) {
             const auto& e = m.entry;
@@ -3629,17 +3629,29 @@ namespace {
             bw[kBelly] = std::max(bw[kBelly], OStrandsLink::Belly(act->GetFormID()));   // 2.6e: full of what OStrands put in him
             for (int i = 0; i < kNB; ++i) ease(s.bulge[i], bw[i], 0.08f, bulging ? 0.25f : linger);
             // (the first time each session it is always sent: a save made mid-scene keeps the morphs it had)
-            if (constexpr bool kHipFix = false; kHipFix) {   // 2.7.8p: the hip-fold correction, each leg by its own bend (live shapes only - nothing is asked of RaceMenu)
-                // (2.7.8t: OFF - the fold is the body's own hip bend (still there with the original HIMBO weights), and with this on it got deeper)
+            {   // 2.7.8p: the hip-fold correction, each leg by its own bend (live shapes only - nothing is asked of RaceMenu)
+                // (2.7.8t: Anatomica's own computed push is off - the fold is HIMBO's own (plain HIMBO has it too), and it got deeper)
+                // 2.7.9b: the fold's corrective shapes, sculpted by hand in Outfit Studio on the body posed with his legs drawn up:
+                // "Anatomica Fold L" / "Anatomica Fold R" each by its own leg's bend, "Anatomica Fold" (both sides in one) by the two
+                // legs' average. A body without them: nothing happens
                 for (int side = 0; side < 2; ++side) {
                     const float bend = c.ok ? HipBendLeg(act, c, side == 0) : 0.0f;
-                    const float want = Smooth(std::clamp((bend - 25.0f) / 50.0f, 0.0f, 1.0f));   // (2.7.8q: from 25 degrees, full at 75 - at 57 it was a third)
+                    const float want = Smooth(std::clamp((bend - 20.0f) / 40.0f, 0.0f, 1.0f));   // (2.7.9b: from 20 degrees, full at 60 - the angle the fold shape is sculpted at)
                     float& cur = side ? s.hipFixR : s.hipFixL;
                     const float was = cur;
                     cur += (want - cur) * std::min(1.0f, dt / 0.25f);
                     if (std::abs(cur - was) > 0.005f || (want == 0.0f && cur != 0.0f && cur < 0.01f)) {
                         if (want == 0.0f && cur < 0.01f) cur = 0.0f;
-                        Live::Set(act, side ? "Anatomica Bulge HipFix R" : "Anatomica Bulge HipFix L", "AnatomicaDuring", cur);
+                        Live::Set(act, side ? "Anatomica Fold R" : "Anatomica Fold L", "AnatomicaDuring", cur);   // (2.7.9b: the sculpted shapes)
+                    }
+                }
+                {
+                    static std::unordered_map<RE::FormID, float> foldSent;
+                    const float both = 0.5f * (s.hipFixL + s.hipFixR);
+                    auto [fi, fresh] = foldSent.try_emplace(act->GetFormID(), -1.0f);
+                    if (fresh || std::abs(both - fi->second) > 0.005f || (both == 0.0f && fi->second != 0.0f)) {
+                        Live::Set(act, "Anatomica Fold", "AnatomicaDuring", both);
+                        fi->second = both;
                     }
                 }
             }
