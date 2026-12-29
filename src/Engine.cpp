@@ -745,7 +745,8 @@ namespace {
             // pressed in (in the buffer's own space, before skinning)
             struct Dent {
                 std::vector<std::uint32_t> idx; std::vector<std::array<std::uint16_t, 4>> bone; std::vector<std::array<float, 4>> w;
-                std::vector<RE::NiPoint3> p, d, n; std::vector<float> k; bool any = false; int ver = 0;   // (2.7.7d: n - its skin's outward direction, bind space)   // (k: how much it may be pressed - none at the hole's rim)
+                std::vector<RE::NiPoint3> p, d, n; std::vector<float> k; bool any = false; int ver = 0;
+                std::vector<std::uint8_t> hip;   // 2.7.9: shared by a thigh and the bones above it - the skin the hip correction moves   // (2.7.7d: n - its skin's outward direction, bind space)   // (k: how much it may be pressed - none at the hole's rim)
             };
             mutable Dent dent; mutable int litDent = -1; bool dentTried = false;
             mutable int dentSent = -1;   // 2.7.7h: (the dents last written)
@@ -864,7 +865,7 @@ namespace {
             const std::uint32_t skinOff = static_cast<std::uint32_t>((raw >> 26) & 0x3C);
             if (skinOff + 12 > b.stride) return;
             const std::uint32_t nb = si->skinData->GetBoneCount();
-            std::vector<char> butt(nb, 0), anus(nb, 0);
+            std::vector<char> butt(nb, 0), anus(nb, 0), thighB(nb, 0);   // (2.7.9: thighB)
             bool anyButt = false;
             for (std::uint32_t k = 0; k < nb; ++k) {
                 auto* bo = si->bones[k];
@@ -875,6 +876,7 @@ namespace {
                 else if (std::strstr(nm, "Pelvis") || std::strstr(nm, "Spine [Spn0]") || std::strstr(nm, "Spine1") || std::strstr(nm, "Thigh") ||
                          std::strstr(nm, "Spine2") || std::strstr(nm, "Breast"))   // (2.7.8h: his chest and upper back too - hugs and hands on his chest)
                     butt[k] = 1;
+                if (std::strstr(nm, "Thigh")) thighB[k] = 1;   // 2.7.9
                 if (std::strstr(nm, "Anus") || std::strstr(nm, "Genital") || std::strstr(nm, "Calf")) { anus[k] = 1; butt[k] = 0; }   // (the hole's rim: never pressed - it would part from the rim pieces)
             }
             if (!anyButt) return;
@@ -952,6 +954,11 @@ namespace {
                 }
                 if (kk <= 0.0f) continue;
                 b.dent.idx.push_back(i); b.dent.bone.push_back(bo); b.dent.w.push_back(w); b.dent.k.push_back(kk);
+                {   // 2.7.9: the hip's shared skin - part thigh, part the bones above it
+                    float tw = 0.0f;
+                    for (int k = 0; k < 4; ++k) if (bo[k] != 0xFFFF && thighB[bo[k]]) tw += w[k];
+                    b.dent.hip.push_back(tw > 0.02f && tw < 0.98f ? 1 : 0);
+                }
                 b.dent.p.push_back(PosAt(b.base.data() + static_cast<std::size_t>(i) * b.stride, b.full));
             }
             b.dent.d.assign(b.dent.idx.size(), RE::NiPoint3{});
@@ -1352,6 +1359,49 @@ namespace {
             }
             return h;
         }
+        // 2.7.9: dual quaternions - each bone's turn and move as one, blended so a bend keeps its volume (the game blends the bones'
+        // matrices: where a thigh and his pelvis share the skin and the thigh swings far up, that skin is pulled inward into a fold)
+        struct Qt { float w, x, y, z; };
+        Qt QMul(const Qt& a, const Qt& b) {
+            return { a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z, a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+                     a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x, a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w };
+        }
+        Qt QOfM(const RE::NiMatrix3& M) {
+            const auto& m = M.entry;
+            const float tr = m[0][0] + m[1][1] + m[2][2];
+            Qt q;
+            if (tr > 0.0f) { const float s = std::sqrt(tr + 1.0f) * 2.0f; q = { 0.25f * s, (m[2][1] - m[1][2]) / s, (m[0][2] - m[2][0]) / s, (m[1][0] - m[0][1]) / s }; }
+            else if (m[0][0] > m[1][1] && m[0][0] > m[2][2]) { const float s = std::sqrt(std::max(1e-8f, 1.0f + m[0][0] - m[1][1] - m[2][2])) * 2.0f; q = { (m[2][1] - m[1][2]) / s, 0.25f * s, (m[0][1] + m[1][0]) / s, (m[0][2] + m[2][0]) / s }; }
+            else if (m[1][1] > m[2][2]) { const float s = std::sqrt(std::max(1e-8f, 1.0f + m[1][1] - m[0][0] - m[2][2])) * 2.0f; q = { (m[0][2] - m[2][0]) / s, (m[0][1] + m[1][0]) / s, 0.25f * s, (m[1][2] + m[2][1]) / s }; }
+            else { const float s = std::sqrt(std::max(1e-8f, 1.0f + m[2][2] - m[0][0] - m[1][1])) * 2.0f; q = { (m[1][0] - m[0][1]) / s, (m[0][2] + m[2][0]) / s, (m[1][2] + m[2][1]) / s, 0.25f * s }; }
+            const float l = std::sqrt(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z);
+            if (l > 1e-8f) { q.w /= l; q.x /= l; q.y /= l; q.z /= l; }
+            return q;
+        }
+        struct DQt { Qt r{ 0, 0, 0, 0 }, d{ 0, 0, 0, 0 }; };
+        DQt DQOf(const RE::NiTransform& T) {
+            DQt o; o.r = QOfM(T.rotate);
+            const Qt t{ 0.0f, T.translate.x, T.translate.y, T.translate.z };
+            o.d = QMul(t, o.r); o.d.w *= 0.5f; o.d.x *= 0.5f; o.d.y *= 0.5f; o.d.z *= 0.5f;
+            return o;
+        }
+        void DQAdd(DQt& acc, const DQt& a, float w) {
+            acc.r.w += a.r.w * w; acc.r.x += a.r.x * w; acc.r.y += a.r.y * w; acc.r.z += a.r.z * w;
+            acc.d.w += a.d.w * w; acc.d.x += a.d.x * w; acc.d.y += a.d.y * w; acc.d.z += a.d.z * w;
+        }
+        bool DQApply(DQt q, const RE::NiPoint3& p, RE::NiPoint3& out) {
+            const float n = std::sqrt(q.r.w * q.r.w + q.r.x * q.r.x + q.r.y * q.r.y + q.r.z * q.r.z);
+            if (!(n > 1e-6f)) return false;
+            const float in = 1.0f / n;
+            q.r.w *= in; q.r.x *= in; q.r.y *= in; q.r.z *= in; q.d.w *= in; q.d.x *= in; q.d.y *= in; q.d.z *= in;
+            const Qt c{ q.r.w, -q.r.x, -q.r.y, -q.r.z };
+            const Qt v = QMul(QMul(q.r, Qt{ 0.0f, p.x, p.y, p.z }), c);
+            const Qt t = QMul(q.d, c);   // (the move: twice the vector part)
+            out = { v.x + 2.0f * t.x, v.y + 2.0f * t.y, v.z + 2.0f * t.z };
+            return std::isfinite(out.x) && std::isfinite(out.y) && std::isfinite(out.z);
+        }
+        float g_hipGain = 1.0f;   // 2.7.9: the hip correction's strength (0 = off; this session - not saved yet)
+        long g_hipFrames = 0, g_hipVerts = 0; float g_hipMost = 0.0f; bool g_hipChecked = false;
         bool Inv3(const RE::NiMatrix3& m, RE::NiMatrix3& o) {
             const auto& e = m.entry;
             const float c00 = e[1][1] * e[2][2] - e[1][2] * e[2][1], c01 = e[1][2] * e[2][0] - e[1][0] * e[2][2], c02 = e[1][0] * e[2][1] - e[1][1] * e[2][0];
@@ -1614,9 +1664,11 @@ namespace {
                          for (auto& gb : me.gen) if (gb) genP.push_back(gb->world.translate);
                          g_schlongBones = std::max<long>(g_schlongBones, static_cast<long>(genP.size())); }
                 std::map<const void*, std::vector<RE::NiPoint3>> wantOf;   // 2.7.7m: (worked out once a shape - its buffers hold the same skin)
+                // 2.7.9: the hip correction - the player always, anyone else in a scene
+                const bool hipOn = g_hipGain > 0.0f && a && (a->IsPlayerRef() || g_inScene.contains(id));
                 for (auto& b : st.bufs) {
                     auto& D = b.dent;
-                    if (D.idx.empty() || (!D.any && reach.empty())) continue;
+                    if (D.idx.empty() || (!D.any && reach.empty() && !hipOn)) continue;
                     if (D.n.size() != D.idx.size()) continue;
                     auto* si = b.geo ? b.geo->GetGeometryRuntimeData().skinInstance.get() : nullptr;
                     auto* sd = si ? si->skinData.get() : nullptr;
@@ -1625,7 +1677,7 @@ namespace {
                     auto wf = wantOf.find(wk);
                     const bool reuse = wf != wantOf.end() && wf->second.size() == want.size();
                     if (reuse) want = wf->second;
-                    if (!reuse && !reach.empty() && sd && si->bones) {
+                    if (!reuse && (!reach.empty() || hipOn) && sd && si->bones) {
                         const std::uint32_t nb = sd->GetBoneCount();
                         std::vector<RE::NiTransform> M(nb);
                         std::vector<char> ok(nb, 0);
@@ -1654,7 +1706,7 @@ namespace {
                                 }
                             }
                         }
-                        for (std::size_t q = 0; q < D.idx.size(); ++q) {
+                        if (!reach.empty()) for (std::size_t q = 0; q < D.idx.size(); ++q) {   // (2.7.9: only with a hand near)
                             {
                                 int kb = -1; float wb = 0.0f;
                                 for (int k = 0; k < 4; ++k) if (D.w[q][k] > wb) { wb = D.w[q][k]; kb = k; }
@@ -1738,6 +1790,73 @@ namespace {
                             RE::NiMatrix3 Ai;
                             if (!Inv3(A, Ai)) continue;
                             want[q] = Ai * push * D.k[q];
+                        }
+                        // 2.7.9: the hip correction - where a thigh shares the skin with the bones above it, the difference between where
+                        // the game's skinning puts each point and where a volume-keeping (dual quaternion) bend would, taken back into the
+                        // body's own space. Standing or walking the two agree and nothing moves; with a leg drawn far up it pushes the
+                        // fold at the front of the hip back out. Kept off the root of his schlong and the hole's rim
+                        if (hipOn && D.hip.size() == D.idx.size()) {
+                            const float gain = std::clamp(g_hipGain, 0.0f, 2.0f);
+                            if (!g_hipChecked) {   // (once: a point on one bone must land exactly where the game puts it)
+                                for (std::size_t q = 0; q < D.idx.size(); ++q) {
+                                    int kb = -1;
+                                    for (int k = 0; k < 4; ++k) if (D.w[q][k] > 0.999f) kb = k;
+                                    if (kb < 0) continue;
+                                    const auto* m = mOf(D.bone[q][kb]);
+                                    if (!m) continue;
+                                    DQt acc; DQAdd(acc, DQOf(*m), 1.0f);
+                                    RE::NiPoint3 xd;
+                                    if (!DQApply(acc, D.p[q] * m->scale, xd)) continue;
+                                    logger::info("Anatomica hip correction: check - a point on one bone lands {:.4f} units from where the game puts it (should be about 0)", (xd - *m * D.p[q]).Length());
+                                    g_hipChecked = true;
+                                    break;
+                                }
+                            }
+                            std::vector<RE::NiPoint3> hw(D.idx.size(), RE::NiPoint3{});
+                            float most = 0.0f; long nh = 0;
+                            std::vector<DQt> dqB(nb); std::vector<char> dqOk(nb, 0);   // (each bone's, worked out once a frame)
+                            for (std::size_t q = 0; q < D.idx.size(); ++q) {
+                                if (!D.hip[q]) continue;
+                                RE::NiPoint3 x{}; RE::NiMatrix3 A; for (auto& row : A.entry) for (auto& e : row) e = 0.0f;
+                                DQt acc; Qt q0{ 1, 0, 0, 0 }; bool first = true;
+                                float wt = 0.0f, sc = 0.0f;
+                                for (int k = 0; k < 4; ++k) {
+                                    const float w = D.w[q][k];
+                                    if (w <= 0.0f) continue;
+                                    const auto* m = mOf(D.bone[q][k]);
+                                    if (!m) continue;
+                                    x += (*m * D.p[q]) * w;
+                                    for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) A.entry[r][c] += m->rotate.entry[r][c] * m->scale * w;
+                                    const std::uint16_t bk = D.bone[q][k];
+                                    if (!dqOk[bk]) { dqB[bk] = DQOf(*m); dqOk[bk] = 1; }
+                                    const DQt& dq = dqB[bk];
+                                    float sw = w;   // (each bone's turn taken the short way round, as the first one's)
+                                    if (first) { q0 = dq.r; first = false; }
+                                    else if (dq.r.w * q0.w + dq.r.x * q0.x + dq.r.y * q0.y + dq.r.z * q0.z < 0.0f) sw = -w;
+                                    DQAdd(acc, dq, sw); wt += w; sc += m->scale * w;
+                                }
+                                if (wt < 0.98f) continue;
+                                RE::NiPoint3 xd;
+                                if (!DQApply(acc, D.p[q] * (sc / wt), xd)) continue;
+                                RE::NiPoint3 dw = xd - x;
+                                float dl = dw.Length();
+                                if (dl < 1e-4f) continue;
+                                if (dl > 5.0f) { dw = dw * (5.0f / dl); dl = 5.0f; }
+                                float kc = 1.0f;
+                                for (std::size_t g = 0; g < std::min<std::size_t>(genP.size(), 3); ++g)
+                                    kc = std::min(kc, ss(((x - genP[g]).Length() - 8.0f) / 5.0f));
+                                const float kk = gain * D.k[q] * kc;
+                                if (kk <= 0.0f) continue;
+                                RE::NiMatrix3 Ai;
+                                if (!Inv3(A, Ai)) continue;
+                                hw[q] = Ai * dw * kk;
+                                most = std::max(most, dl * kk);
+                                ++nh;
+                            }
+                            if (most >= 0.08f) {   // (a bend too small to show is left alone - no write)
+                                for (std::size_t q = 0; q < D.idx.size(); ++q) want[q] += hw[q];
+                                ++g_hipFrames; g_hipVerts += nh; g_hipMost = std::max(g_hipMost, most);
+                            }
                         }
                         wantOf[wk] = want;
                     }
@@ -2280,7 +2399,7 @@ namespace {
                         // something rebuilds his body 20-30 times a minute
                         struct TopoCache { Topo t; Buf::Dent dent; bool dentTried = false; };
                         static std::unordered_map<std::string, TopoCache> cache;
-                        const std::string key = std::format("{}|{}|{}|{}|{}|{}", static_cast<const void*>(m), b.n, b.stride, pi, sp->numPartitions, g_perf.handPress ? 1 : 0);
+                        const std::string key = std::format("{}|{}|{}|{}|{}|{}", static_cast<const void*>(m), b.n, b.stride, pi, sp->numPartitions, (g_perf.handPress || g_hipGain > 0.0f) ? 1 : 0);
                         const bool fresh = !b.dentTried && b.topoFor != m;
                         auto hit = fresh && !b.hasN ? cache.find(key) : cache.end();
                         if (hit != cache.end()) {
@@ -2294,7 +2413,7 @@ namespace {
                             b.dentTried = hit->second.dentTried;
                             b.topoFor = m;
                         } else {
-                            if (g_perf.handPress && !b.dentTried) { MakeDent(b, si, sp, pi, raw); b.topoFor = nullptr; }   // 2.7.7
+                            if ((g_perf.handPress || g_hipGain > 0.0f) && !b.dentTried) { MakeDent(b, si, sp, pi, raw); b.topoFor = nullptr; }   // 2.7.7 (2.7.9: the hip correction reads the same skin)
                             if (b.topoFor != m) MakeTopo(b, sp);
                             if (fresh && !b.hasN) {
                                 if (cache.size() > 64) cache.clear();
@@ -2891,6 +3010,9 @@ namespace {
                     if (g_dentFrames)
                         logger::info("Anatomica live shapes: hands pressing - {} frames with a dent (about {} vertices pressed each), deepest {:.2f}, {:.3f} ms a frame with one",
                                      g_dentFrames, g_dentVerts / std::max(1L, g_dentFrames), g_dentDeep, g_dentUs / 1000.0 / std::max(1L, g_dentFrames));
+                    if (g_hipFrames)   // 2.7.9
+                        logger::info("Anatomica hip correction: {} frames with a hip bent far enough to correct (about {} points moved each), most {:.2f} units",
+                                     g_hipFrames, g_hipVerts / std::max(1L, g_hipFrames), g_hipMost);
                     if (!g_ownerStat.empty()) {   // 2.7.7h
                         std::string o;
                         for (auto& [fid, os] : g_ownerStat) {
@@ -2911,7 +3033,7 @@ namespace {
                 g_logAt = now; g_writes = 0; g_drawn = 0; g_drawUs = 0.0; g_bytes = 0.0; g_rescans = 0; g_fallback = 0; g_smoothFrames = 0;
                 g_whyRoot = g_whyPart = g_whyVb = g_whyAge = 0; g_quickBack = 0; g_whyNames.clear(); g_early = 0; g_offThread = 0; g_prescans = 0; g_replAfterEq = g_replNoEq = g_eqEvents = 0; g_replLogged = 0; g_skipFrames = 0; g_deltaSaved = 0;
                 g_vChanged = g_vKept = 0; g_deltaB = g_fullB = 0.0; g_fullN = 0;
-                g_dentFrames = 0; g_dentVerts = 0; g_dentDeep = 0.0f; g_dentUs = 0.0; g_liftFrames = 0; g_liftMost = 0.0f; g_atSchlong = 0; g_schlongBones = 0; g_schlongNear = 1e9f;
+                g_dentFrames = 0; g_dentVerts = 0; g_dentDeep = 0.0f; g_dentUs = 0.0; g_hipFrames = 0; g_hipVerts = 0; g_hipMost = 0.0f; g_liftFrames = 0; g_liftMost = 0.0f; g_atSchlong = 0; g_schlongBones = 0; g_schlongNear = 1e9f;
             }
         }
         // 2.7.6i: right after Anatomica asks RaceMenu to rebuild a man (his shapes RaceMenu keeps: looseness, the lasting swell,
@@ -4705,6 +4827,12 @@ namespace Engine {
                 }
                 help("For the men smoothed every frame: the bulge, the rim and the ring overshoot a little and settle back like soft "
                      "flesh. 0% = none (they follow exactly), 30% a slight give, 100% a few wobbles each stroke.");
+                {   // 2.7.9
+                    float hg = Live::g_hipGain * 100.0f;
+                    if (Tr::SliderFloat("Hip bend correction", &hg, 0.0f, 200.0f, "%.0f%%")) { Live::g_hipGain = hg / 100.0f; ch = true; }
+                }
+                help("With a leg drawn far up the skin at the front of his hip folds in (the game's skinning). This pushes it back out the way a "
+                     "real hip bends, in any pose - nothing changes standing or walking. 0% = off. (Not kept between game starts yet.)");
                 ch |= Tr::Checkbox("Hands press into his skin", &p.handPress);   // 2.7.7 (2.7.7l: his hips, waist and thighs too)
                 help("His partners' hands and fingers push dents into his butt, hips, waist and thighs where they touch, instead of "
                      "sinking through when an animation puts them a little too deep. The skin round the hand is drawn in with it.");
