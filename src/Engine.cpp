@@ -546,6 +546,7 @@ namespace {
         float fitOpen = 0.0f;                    // 2.7.4b: how far the bones open him beyond what he already is (eased, follows the lip)
         float fit4[4]{};                         // 2.7.4d: the same per side (right, up, left, down) - his hole takes the shaft's shape
         RE::FormID beastLogged = 0; double beastLogAt = -100.0; float beastMax = 0.0f, beastR = 0.0f; bool beastGuess = false;
+        double beastPpaAt = -100.0, beastPpaLog = -100.0; float beastPpaScale = 1.0f;   // 2.7.8s: PPA seen opening him itself (SexLab scenes)
         double inLast = -100.0;                  // last time a schlong was found in him by the bones
         bool held = false;                       // kept in by the hold this tick
         float reachMax = 0.0f;                   // how deep the tip has been lately (the inside stays open behind it)
@@ -2074,13 +2075,14 @@ namespace {
             // (his groin's crease is at about 64, his navel near 80)
             int nMasked = 0;
             {
-                constexpr float kFrom = 68.0f, kFull = 76.0f;
+                constexpr float kFrom = 82.0f, kFull = 90.0f;   // (2.7.8t: was 68-76 - now only above his navel, away from the fold)
+                constexpr float kSideFull = 9.0f, kSideOff = 14.0f;   // 2.7.8t: and off the sides of his belly toward his hips
                 for (auto& [nm, mo] : *copy) {
                     if (nm.rfind("Anatomica Bulge", 0) != 0 || mo.idx.empty()) continue;
                     std::size_t w = 0;
                     for (std::size_t q = 0; q < mo.idx.size(); ++q) {
                         const std::uint32_t i = mo.idx[q];
-                        const float k = i < n ? Smooth((P[i].z - kFrom) / (kFull - kFrom)) : 1.0f;
+                        const float k = i < n ? Smooth((P[i].z - kFrom) / (kFull - kFrom)) * Smooth((kSideOff - std::abs(P[i].x)) / (kSideOff - kSideFull)) : 1.0f;
                         const RE::NiPoint3 dd = mo.d[q] * k;
                         if (k < 1.0f) ++nMasked;
                         if (dd.Length() > 1e-3f) { mo.idx[w] = mo.idx[q]; mo.d[w] = dd; ++w; }
@@ -2185,7 +2187,7 @@ namespace {
                 }
             }
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            logger::info("Anatomica live shapes: {} of the bulge's shaft sections smoothed over his skin, kept within each one's own reach; {} bulge points faded out below his groin; hip-fold correction on {} points ({:.0f} ms, once for this body)", nSoft, nMasked, nFix, ms);
+            logger::info("Anatomica live shapes: {} of the bulge's shaft sections smoothed over his skin, kept within each one's own reach; {} bulge points faded out below his navel and off his sides (2.7.8t: hip-fold correction off); hip-fold correction on {} points ({:.0f} ms, once for this body)", nSoft, nMasked, nFix, ms);
             auto* res = copy.get();
             done[m] = std::move(copy);
             return res;
@@ -3505,7 +3507,8 @@ namespace {
             bw[kBelly] = std::max(bw[kBelly], OStrandsLink::Belly(act->GetFormID()));   // 2.6e: full of what OStrands put in him
             for (int i = 0; i < kNB; ++i) ease(s.bulge[i], bw[i], 0.08f, bulging ? 0.25f : linger);
             // (the first time each session it is always sent: a save made mid-scene keeps the morphs it had)
-            {   // 2.7.8p: the hip-fold correction, each leg by its own bend (live shapes only - nothing is asked of RaceMenu)
+            if (constexpr bool kHipFix = false; kHipFix) {   // 2.7.8p: the hip-fold correction, each leg by its own bend (live shapes only - nothing is asked of RaceMenu)
+                // (2.7.8t: OFF - the fold is the body's own hip bend (still there with the original HIMBO weights), and with this on it got deeper)
                 for (int side = 0; side < 2; ++side) {
                     const float bend = c.ok ? HipBendLeg(act, c, side == 0) : 0.0f;
                     const float want = Smooth(std::clamp((bend - 25.0f) / 50.0f, 0.0f, 1.0f));   // (2.7.8q: from 25 degrees, full at 75 - at 57 it was a third)
@@ -3603,7 +3606,26 @@ namespace {
                 }
                 if (!fitting) for (auto& f : s.fit4) f = std::max(0.0f, f - dt / 0.5f);   // out of him: give it back
                 if (direct) Wink::SetDirectFit(act, fitRt.ni(), fitUp.ni(), s.fit4);
+                // 2.7.8s: PPA leaves beast forms out of OStim scenes - but in SexLab scenes it can track them and open him itself (it
+                // scales his rim bones). Both opening the one hole blew it far open: while PPA is seen scaling them, Anatomica's own
+                // opening stays off (and comes back 3 s after PPA lets go)
+                bool ppaOpens = false;
                 if (dw.beastOpen && c.ok && beast) {
+                    float sc = 1.0f;
+                    if (auto* rt = act->Get3D(false))
+                        for (const char* nm : { "NPC LT Anus2", "NPC RT Anus2", "NPC LB Anus2", "NPC RB Anus2", "NPC LT Anus1", "NPC RT Anus1", "NPC LB Anus1", "NPC RB Anus1" })
+                            if (auto* nd = NodeC(rt, nm)) sc = std::max(sc, nd->local.scale);
+                    if (sc > 1.03f) { s.beastPpaAt = now; s.beastPpaScale = std::max(s.beastPpaScale, sc); }
+                    ppaOpens = now - s.beastPpaAt < 3.0;
+                    if (ppaOpens && now - s.beastPpaLog > 20.0) {
+                        const char* an = act->GetDisplayFullName();
+                        const char* bn = bo->GetDisplayFullName();
+                        logger::info("Anatomica beast open: {} round {} ({:08X}) - PPA is opening him itself (his rim bones scaled up to {:.2f}), so Anatomica's own opening stays off",
+                                     an ? an : "?", bn ? bn : "?", bo->GetFormID(), s.beastPpaScale);
+                        s.beastPpaLog = now; s.beastPpaScale = 1.0f;
+                    }
+                }
+                if (dw.beastOpen && c.ok && beast && !ppaOpens) {
                     float r = Fluid::GirthAt(bo, (c.h + c.a * (0.4f * c.sc)).ni(), c.a.ni());
                     bool guess = false;
                     if (r > 4.5f * c.sc) r = -1.0f;   // 2.6s: a slice across him at a slant (he was off to the side) reads far too thick
