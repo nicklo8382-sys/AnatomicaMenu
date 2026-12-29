@@ -54,6 +54,8 @@
 //     and Overlay interfaces (what the script's colour pass did)
 //  ~10 checks a second for a handful of men: a few bone positions and some vector maths each - microseconds.
 // ---------------------------------------------------------------------------------------------------------------
+namespace Engine { namespace PoseSave { void LoadPoses(double now); bool HasPose(std::string_view slider); float MatchNamed(RE::Actor* a, std::size_t i); std::size_t Count(); std::string SliderOf(std::size_t i); } }   // 2.7.9c
+
 namespace {
     using clk = std::chrono::steady_clock;
     double Now() { return std::chrono::duration<double>(clk::now().time_since_epoch()).count(); }
@@ -460,7 +462,7 @@ namespace {
         }
     }
 
-    namespace PoseSave { void LoadPoses(double now); bool HasPose(std::string_view slider); float MatchNamed(RE::Actor* a, std::size_t i); std::size_t Count(); std::string SliderOf(std::size_t i); }   // 2.7.9c (below)
+    namespace PoseSave = Engine::PoseSave;   // 2.7.9c (in Engine, below)
     namespace Live { void LiftHands(RE::Actor* a); namespace Detect { void Add(const std::string& kind, const std::string& what); } }   // (2.7.7m: Detect below)
     // the game's own call that poses an actor each frame: ours runs right after it
     struct AnimHook {
