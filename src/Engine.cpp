@@ -2118,7 +2118,7 @@ namespace {
                     }
                     // each vertex's pelvis / thigh shares (as the buffer that draws it has them), and each hip joint: the middle of
                     // the ring of skin its thigh and the rest share about evenly
-                    std::vector<std::array<float, 3>> wv(n, std::array<float, 3>{ 0.0f, 0.0f, 0.0f });
+                    std::vector<std::array<float, 4>> wv(n, std::array<float, 4>{ 0.0f, 0.0f, 0.0f, 0.0f });   // (pelvis, left thigh, right thigh, genital + anus)
                     std::vector<char> wok(n, 0);
                     RE::NiPoint3 JL{ 0.0f, 0.0f, 0.0f }, JR{ 0.0f, 0.0f, 0.0f };
                     float nJL = 0.0f, nJR = 0.0f;
@@ -2130,7 +2130,7 @@ namespace {
                         if (!src) continue;
                         const std::uint8_t* v = src + static_cast<std::size_t>(i) * stride + skinOff;
                         std::uint16_t hw[4]; std::memcpy(hw, v, 8);
-                        float wP = 0.0f, wL = 0.0f, wR = 0.0f, tot = 0.0f; bool skip = false;
+                        float wP = 0.0f, wL = 0.0f, wR = 0.0f, wG = 0.0f, tot = 0.0f;
                         for (int k = 0; k < 4; ++k) {
                             const float w = Half2F(hw[k]);
                             if (!(w > 0.0f)) continue;
@@ -2138,13 +2138,13 @@ namespace {
                             const std::uint32_t g = (pq.bones && local < pq.numBones) ? pq.bones[local] : 0xFFFFu;
                             if (g >= nb) continue;
                             tot += w;
-                            if (bad[g] && w > 0.01f) skip = true;
+                            if (bad[g]) wG += w;
                             if (static_cast<int>(g) == kP) wP += w; else if (static_cast<int>(g) == kL) wL += w; else if (static_cast<int>(g) == kR) wR += w;
                         }
                         if (tot <= 0.0f) continue;
-                        wP /= tot; wL /= tot; wR /= tot;
-                        wv[i] = { wP, wL, wR };
-                        wok[i] = skip ? 0 : 1;
+                        wP /= tot; wL /= tot; wR /= tot; wG /= tot;
+                        wv[i] = { wP, wL, wR, wG };
+                        wok[i] = 1;
                         if (wL > 0.35f && wL < 0.65f) { JL += P[i]; nJL += 1.0f; }
                         if (wR > 0.35f && wR < 0.65f) { JR += P[i]; nJR += 1.0f; }
                     }
@@ -2155,7 +2155,10 @@ namespace {
                     for (std::uint32_t i = 0; i < n && nJL > 0.0f && nJR > 0.0f; ++i) {
                         if (!wok[i]) continue;
                         const RE::NiPoint3& p = P[i];
-                        if (p.y < -3.0f || p.z < 50.0f || p.z > 88.0f) continue;
+                        // (2.7.8r: every edge of it faded - cut off at a line (the front, a height, skin on the genital bones) the pushed
+                        // skin stepped off the skin left alone: a torn-looking edge along his groin's fold)
+                        const float edge = Smooth((p.y + 6.0f) / 4.0f) * Smooth((p.z - 48.0f) / 6.0f) * Smooth((92.0f - p.z) / 6.0f) * (1.0f - Smooth(wv[i][3] / 0.3f));
+                        if (edge <= 0.0f) continue;
                         const RE::NiPoint3 dc = p - C;
                         // (2.7.8q: kept off only the schlong's piece itself - round his groin and below 71 units up; above that the fold
                         // beside his navel is reached too: 2.7.8p left it alone, inside the 14 units)
@@ -2164,9 +2167,9 @@ namespace {
                         const float wP = wv[i][0], wL = wv[i][1], wR = wv[i][2];
                         for (int side = 0; side < 2; ++side) {
                             const float wT = side ? wR : wL;
-                            if (wT <= 0.02f || wT >= 0.98f) continue;
+                            if (wT <= 0.0f || wT >= 1.0f) continue;
                             const float share = 4.0f * wT * (1.0f - wT) * std::min(1.0f, (wP + wT) * 1.5f);
-                            const float mag = 2.5f * share * crot;   // (2.7.8q: 1.2 barely showed)
+                            const float mag = 2.5f * share * crot * edge;   // (2.7.8q: 1.2 barely showed)
                             if (mag < 1e-3f) continue;
                             RE::NiPoint3 dir = p - (side ? JR : JL);
                             dir.y += 0.5f * std::sqrt(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);   // (out, and forward)
