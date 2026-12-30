@@ -54,6 +54,7 @@
 //     and Overlay interfaces (what the script's colour pass did)
 //  ~10 checks a second for a handful of men: a few bone positions and some vector maths each - microseconds.
 // ---------------------------------------------------------------------------------------------------------------
+namespace Engine { void LoadPerfIni(); }   // 2.7.9p (in Engine, below - Tick is up here)
 namespace Engine { namespace PoseSave { void SetLive(const std::string& sl, float measure, float strength); bool IsDisabled(std::string_view sl); std::size_t AutoCount(); bool AutoAt(std::size_t i, std::string& sl, int& feat, float& from, float& to); bool IsAuto(std::string_view sl); bool StageOff(double now); float LastDeg(); void LoadPoses(double now); bool HasPose(std::string_view slider); float MatchNamed(RE::Actor* a, std::size_t i); std::size_t Count(); std::string SliderOf(std::size_t i); } }   // 2.7.9c
 
 namespace {
@@ -4596,7 +4597,7 @@ namespace {
 
     void Tick() {
         g_queued = false;
-        { static bool perfRead = false; if (!perfRead) { perfRead = true; LoadPerfIni(); } }   // 2.7.9p
+        { static bool perfRead = false; if (!perfRead) { perfRead = true; Engine::LoadPerfIni(); } }   // 2.7.9p
         const double now = Now();
         const float dt = g_last > 0.0 ? static_cast<float>(std::min(now - g_last, 0.5)) : 0.0f;
         g_last = now;
