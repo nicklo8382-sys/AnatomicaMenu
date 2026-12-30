@@ -2050,7 +2050,7 @@ namespace {
                         if (L.cur[sd].SqrLength() > 0.0f || L.applied[sd].SqrLength() > 0.0f) live = true;
                         g_liftMost = std::max(g_liftMost, L.cur[sd].Length());
                     }
-                    for (int sd = 0; sd < 2; ++sd) for (int f = 0; f < 5; ++f) if (L.fAng[sd][f] > 1e-4f) { live = true; if (!held[sd] && !fingerNeed.contains({it->first, sd})) L.fAng[sd][f] = std::max(0.0f, L.fAng[sd][f] - dt * 3.0f); }   // 2.7.8b (2.7.8c: quicker)
+                    for (int sd = 0; sd < 2; ++sd) for (int f = 0; f < 5; ++f) if (L.fAng[sd][f] > 1e-4f) { live = true; if (!held[sd] && !fingerNeed.contains({it->first, sd})) L.fAng[sd][f] = std::max(0.0f, L.fAng[sd][f] - dt * (liftNeed.contains({it->first, sd}) ? 0.4f : 3.0f)); }   // 2.7.9j: slowly while his hand is still on him - a finger turned out of reach dropped back at full speed, went into his skin, turned up again and so on: the thumb jittered (quickly once the hand has left him, as before)   // 2.7.8b (2.7.8c: quicker)
                     if (live) ++g_liftFrames;
                     if (!live) it = g_lift.erase(it); else ++it;
                 }
@@ -3705,7 +3705,7 @@ namespace {
                     if (std::abs(cur - was) > 0.005f || (want == 0.0f && cur != 0.0f && cur < 0.01f)) {
                         if (want == 0.0f && cur < 0.01f) cur = 0.0f;
                         if (!PoseSave::HasPose(side ? "Anatomica Fold R" : "Anatomica Fold L"))   // (2.7.9c: one with a pose file is matched by pose below)
-                            if (!SetMorph(act, side ? "Anatomica Fold R" : "Anatomica Fold L", "AnatomicaDuring", cur)) update = true;   // (2.7.9b: the sculpted shapes; 2.7.9h: RaceMenu with live shapes off)
+                            if (!Live::Set(act, side ? "Anatomica Fold R" : "Anatomica Fold L", "AnatomicaDuring", cur) && !Live::On() && g_morph) { g_morph->SetMorph(act, side ? "Anatomica Fold R" : "Anatomica Fold L", "AnatomicaDuring", cur); update = true; }   // (2.7.9b: the sculpted shapes; 2.7.9h: RaceMenu with live shapes off)
                     }
                 }
                 {
@@ -3713,7 +3713,7 @@ namespace {
                     const float both = 0.5f * (s.hipFixL + s.hipFixR);
                     auto [fi, fresh] = foldSent.try_emplace(act->GetFormID(), -1.0f);
                     if (!PoseSave::HasPose("Anatomica Fold") && (fresh || std::abs(both - fi->second) > 0.005f || (both == 0.0f && fi->second != 0.0f))) {
-                        if (!SetMorph(act, "Anatomica Fold", "AnatomicaDuring", both)) update = true;   // (2.7.9h)
+                        if (!Live::Set(act, "Anatomica Fold", "AnatomicaDuring", both) && !Live::On() && g_morph) { g_morph->SetMorph(act, "Anatomica Fold", "AnatomicaDuring", both); update = true; }   // (2.7.9h)
                         fi->second = both;
                     }
                 }
@@ -3774,7 +3774,7 @@ namespace {
                         cur += (want - cur) * std::min(1.0f, dt / 0.25f);
                         if (want == 0.0f && cur < 0.01f) cur = 0.0f;
                         if (std::abs(cur - was) > 0.005f || (cur == 0.0f && was != 0.0f))
-                            if (!SetMorph(act, sl.c_str(), "AnatomicaDuring", cur)) update = true;   // (2.7.9h: RaceMenu, slower, with live shapes off)
+                            if (!Live::Set(act, sl.c_str(), "AnatomicaDuring", cur) && !Live::On() && g_morph) { g_morph->SetMorph(act, sl.c_str(), "AnatomicaDuring", cur); update = true; }   // (2.7.9h: RaceMenu, slower, with live shapes off - 2.7.9k: only then: a body without these shapes (an NPC's other body) went to RaceMenu on every change, ~1100 rebuilds a minute, and the bulge flickered on each)
                         static std::unordered_map<std::string, double> logAtA;
                         if (double& la = logAtA[sl]; now - la > 15.0) {
                             la = now;
@@ -3790,7 +3790,7 @@ namespace {
                         cur += (want - cur) * std::min(1.0f, dt / 0.25f);
                         if (want == 0.0f && cur < 0.01f) cur = 0.0f;
                         if (std::abs(cur - was) > 0.005f || (cur == 0.0f && was != 0.0f))
-                            if (!SetMorph(act, sl.c_str(), "AnatomicaDuring", cur)) update = true;   // (2.7.9h: RaceMenu, slower, with live shapes off)
+                            if (!Live::Set(act, sl.c_str(), "AnatomicaDuring", cur) && !Live::On() && g_morph) { g_morph->SetMorph(act, sl.c_str(), "AnatomicaDuring", cur); update = true; }   // (2.7.9h: RaceMenu, slower, with live shapes off - 2.7.9k: only then: a body without these shapes (an NPC's other body) went to RaceMenu on every change, ~1100 rebuilds a minute, and the bulge flickered on each)
                         static std::unordered_map<std::string, double> logAt;   // (2.7.9d: how well each pose matches, every 15 s)
                         if (double& la = logAt[sl]; now - la > 15.0) {
                             la = now;
