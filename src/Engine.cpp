@@ -2149,7 +2149,9 @@ namespace {
         // The smoothed set is a new copy kept for the session (the old one stays as it was: the draw thread may be reading it).
         // 2.7.9d: how low on his belly the bulge reaches (kept in its own file; read when a body's shapes are first prepared)
         float g_reachLow = 68.0f; bool g_reachSides = false, g_reachRead = false;
-        bool g_reachSoften = true, g_reachMask = true;   // 2.7.9l: (tests - BulgeReach.ini Soften=0 / Mask=0: the live bulge as drawn, not widened / not faded below Low)
+        // 2.7.9m: the live bulge as drawn - widened (2.7.8k) its sections' edges made a crease across his belly (on all fours, standing);
+        // as drawn it matches RaceMenu's. Soften=1 in BulgeReach.ini widens it again; Mask=0 leaves off the fade below Low
+        bool g_reachSoften = false, g_reachMask = true;
         void LoadReach() {
             if (g_reachRead) return;
             g_reachRead = true;
@@ -2179,8 +2181,9 @@ namespace {
                 // each, a few units apart, showed as two separate lumps with a dip between; widened, they overlap and read as one)
                 return nm.rfind("Anatomica Bulge", 0) == 0 && nm.find("Knot") == std::string::npos && nm.find("Belly") == std::string::npos;
             };
-            bool any = false;
-            for (auto& [nm, mo] : *m) if (soften(nm)) { any = true; break; }
+            bool any = false;   // (2.7.9m: any bulge shape - widened or only faded below Low)
+            for (auto& [nm, mo] : *m) if (nm.rfind("Anatomica Bulge", 0) == 0) { any = true; break; }
+            if (!g_reachSoften && !g_reachMask) any = false;
             if (!any) { done[m] = nullptr; return m; }
             auto* t = sp && sp->numPartitions ? sp->partitions[0].buffData : nullptr;
             if (!t || !t->rawVertexData) return m;   // (tried again next look)
