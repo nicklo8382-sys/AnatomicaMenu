@@ -4840,9 +4840,11 @@ namespace Engine {
             R.entry[2][0] = -ca * sb * cg + sa * sg; R.entry[2][1] = ca * sb * sg + sa * cg; R.entry[2][2] = ca * cb;
             return R;
         }
+        void LoadCfg();   // (2.7.9e, below)
         void LoadPoses(double now) {
             if (now - g_posesAt < 10.0) return;
             g_posesAt = now;
+            { std::lock_guard lk(g_px); LoadCfg(); }   // (2.7.9e)
             std::vector<PoseFile> got;
             std::error_code ec;
             const std::filesystem::path dir = "Data\\CalienteTools\\BodySlide\\PoseData";
@@ -4898,6 +4900,48 @@ namespace Engine {
             }
             g_poses = std::move(got);
         }
+        // 2.7.9e: per-slider matching settings (SKSE\Plugins\AnatomicaMenu\PoseShapes.ini, one [section] per slider): which bones
+        // decide (Legs / Hips / Thighs / Chest / a list of bone names) and how close counts (Full / Zero, average degrees) - a slider
+        // judged on his thighs alone, with wide limits, comes in on every pose that bends his hips the same way
+        struct ShapeCfg { std::vector<std::pair<std::string, float>> bones; float full = 8.0f, zero = 30.0f; bool set = false; };
+        std::unordered_map<std::string, ShapeCfg> g_cfg;
+        void LoadCfg() {
+            g_cfg.clear();
+            std::ifstream f("Data\\SKSE\\Plugins\\AnatomicaMenu\\PoseShapes.ini");
+            std::string line, sec;
+            auto trim = [](std::string x) { const auto a = x.find_first_not_of(" \t"); const auto b = x.find_last_not_of(" \t\r"); return a == std::string::npos ? std::string() : x.substr(a, b - a + 1); };
+            while (std::getline(f, line)) {
+                if (const auto sc = line.find(';'); sc != std::string::npos) line = line.substr(0, sc);
+                line = trim(line);
+                if (line.empty()) continue;
+                if (line.front() == '[' && line.back() == ']') { sec = trim(line.substr(1, line.size() - 2)); continue; }
+                const auto eq = line.find('=');
+                if (sec.empty() || eq == std::string::npos) continue;
+                const std::string k = Lower(trim(line.substr(0, eq))), v = trim(line.substr(eq + 1));
+                auto& c = g_cfg[sec];
+                if (k == "full") c.full = std::clamp(std::strtof(v.c_str(), nullptr), 0.0f, 90.0f);
+                else if (k == "zero") c.zero = std::clamp(std::strtof(v.c_str(), nullptr), 1.0f, 120.0f);
+                else if (k == "bones") {
+                    c.set = true; c.bones.clear();
+                    const std::string lv = Lower(v);
+                    if (lv == "thighs") c.bones = { { "NPC L Thigh [LThg]", 1.0f }, { "NPC R Thigh [RThg]", 1.0f } };
+                    else if (lv == "hips") c.bones = { { "NPC Pelvis [Pelv]", 1.0f }, { "NPC L Thigh [LThg]", 1.5f }, { "NPC R Thigh [RThg]", 1.5f } };
+                    else if (lv == "chest") c.bones = { { "NPC Spine1 [Spn1]", 0.5f }, { "NPC Spine2 [Spn2]", 1.0f }, { "NPC L Clavicle [LClv]", 1.0f }, { "NPC R Clavicle [RClv]", 1.0f }, { "NPC L UpperArm [LUar]", 2.0f }, { "NPC R UpperArm [RUar]", 2.0f } };
+                    else if (lv == "legs") c.set = false;
+                    else {
+                        std::size_t st = 0;
+                        while (st <= v.size()) {
+                            const auto cm = v.find(',', st);
+                            const std::string b = trim(v.substr(st, cm == std::string::npos ? std::string::npos : cm - st));
+                            if (!b.empty()) c.bones.emplace_back(b, 1.0f);
+                            if (cm == std::string::npos) break;
+                            st = cm + 1;
+                        }
+                    }
+                }
+            }
+            if (!g_cfg.empty()) logger::info("Anatomica pose saver: PoseShapes.ini - settings for {} slider(s)", g_cfg.size());
+        }
         bool HasPose(std::string_view slider) {
             for (auto& p : g_poses) if (p.slider == slider) return true;
             return false;
@@ -4928,10 +4972,17 @@ namespace Engine {
                 { "NPC L UpperArm [LUar]", 2.0f }, { "NPC R UpperArm [RUar]", 2.0f } };
             const std::string lo = Lower(pf.slider);
             const bool chest = lo.find("breast") != std::string::npos || lo.find("brest") != std::string::npos || lo.find("chest") != std::string::npos;
+            float full = 8.0f, zero = 30.0f;
+            std::vector<std::pair<std::string, float>> use;
+            for (auto& [b, w] : (chest ? kChest : kLegs)) use.emplace_back(b, w);
+            if (auto ci = g_cfg.find(pf.slider); ci != g_cfg.end()) {   // (2.7.9e)
+                full = ci->second.full; zero = std::max(ci->second.zero, full + 1.0f);
+                if (ci->second.set && !ci->second.bones.empty()) use = ci->second.bones;
+            }
             float sum = 0.0f, wsum = 0.0f;
-            for (auto& [bn, w] : (chest ? kChest : kLegs)) {
+            for (auto& [bn, w] : use) {
                 auto rt = g_rest.find(bn);
-                auto* n = root->GetObjectByName(RE::BSFixedString(bn));
+                auto* n = root->GetObjectByName(RE::BSFixedString(bn.c_str()));
                 if (rt == g_rest.end() || !n) continue;
                 std::array<float, 3> fe{ 0.0f, 0.0f, 0.0f };
                 if (auto fi = pf.e.find(bn); fi != pf.e.end()) fe = fi->second;
@@ -4948,7 +4999,7 @@ namespace Engine {
             }
             if (wsum <= 0.0f) return 0.0f;
             const float d = sum / wsum;
-            const float x = std::clamp((d - 8.0f) / 22.0f, 0.0f, 1.0f);
+            const float x = std::clamp((d - full) / (zero - full), 0.0f, 1.0f);
             return 1.0f - x * x * (3.0f - 2.0f * x);
         }
         float MatchNamed(RE::Actor* a, std::size_t i) { return i < g_poses.size() ? Match(a, g_poses[i]) : 0.0f; }
@@ -5005,11 +5056,30 @@ namespace Engine {
             const auto t = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
             std::tm tmv{}; localtime_s(&tmv, &t);
             char ts[32]; std::strftime(ts, sizeof(ts), "%Y-%m-%d %H-%M-%S", &tmv);
-            std::string name = who + " " + ts;
+            // 2.7.9d: named after the animation - the OStim scene he is in (the last stage OStim's log names), if there is one
+            std::string anim;
+            if (auto ld = SKSE::log::log_directory()) {
+                std::ifstream lf(*ld / "OStim.log", std::ios::binary);
+                if (lf) {
+                    lf.seekg(0, std::ios::end);
+                    const std::streamoff sz = lf.tellg();
+                    const std::streamoff from = sz > 65536 ? sz - 65536 : 0;
+                    lf.seekg(from);
+                    std::string tail(static_cast<std::size_t>(sz - from), '\0');
+                    lf.read(tail.data(), static_cast<std::streamsize>(tail.size()));
+                    const std::string key = "changed to node ";
+                    if (const auto at = tail.rfind(key); at != std::string::npos) {
+                        const auto e = tail.find_first_of("\r\n", at);
+                        anim = tail.substr(at + key.size(), e == std::string::npos ? std::string::npos : e - at - key.size());
+                    }
+                }
+            }
+            std::string name = anim.empty() ? who + " " + ts : who + " " + anim;
             for (auto& ch : name) if (std::strchr("\\/:*?\"<>|", ch)) ch = '_';
             const std::filesystem::path dir = "Data\\CalienteTools\\BodySlide\\PoseData";
             std::error_code ec; std::filesystem::create_directories(dir, ec);
-            const std::filesystem::path file = dir / (name + ".yaml");
+            std::filesystem::path file = dir / (name + ".yaml");
+            if (!anim.empty() && std::filesystem::exists(file, ec)) { name += std::string(" ") + ts; file = dir / (name + ".yaml"); }   // (the same stage saved again: the time added)
             std::ofstream y(file, std::ios::binary);
             if (!y) return "Could not write " + file.string();
             y << "type: rltv\nrotation: exyz\nname: \"" << name << "\"\ntransforms:\n";
@@ -5026,7 +5096,8 @@ namespace Engine {
                         "(corrective shapes) on exactly the pose an animation puts them in. It reads the actor you selected "
                         "with the console (open the console and click them), or yourself if no one is selected. Pause the "
                         "moment you want by opening this menu, then press Save. The file goes to CalienteTools\\BodySlide\\PoseData "
-                        "(with Mod Organizer: your overwrite folder) - in Outfit Studio open the Pose tab and load it. Only the "
+                        "(with Mod Organizer: your overwrite folder), named after them and the OStim stage they are in (or the time, outside a "
+                        "scene) - in Outfit Studio open the Pose tab and load it. Only the "
                         "bones' turns are saved, not physics movement.");
         if (Tr::Button("Save pose")) PoseSave::g_status = PoseSave::Save();
         if (!PoseSave::g_status.empty()) Tr::TextWrapped(PoseSave::g_status.c_str());
