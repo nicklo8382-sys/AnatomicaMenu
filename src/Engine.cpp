@@ -54,7 +54,7 @@
 //     and Overlay interfaces (what the script's colour pass did)
 //  ~10 checks a second for a handful of men: a few bone positions and some vector maths each - microseconds.
 // ---------------------------------------------------------------------------------------------------------------
-namespace Engine { namespace PoseSave { void LoadPoses(double now); bool HasPose(std::string_view slider); float MatchNamed(RE::Actor* a, std::size_t i); std::size_t Count(); std::string SliderOf(std::size_t i); } }   // 2.7.9c
+namespace Engine { namespace PoseSave { void SetLive(const std::string& sl, float measure, float strength); bool IsDisabled(std::string_view sl); std::size_t AutoCount(); bool AutoAt(std::size_t i, std::string& sl, int& feat, float& from, float& to); bool IsAuto(std::string_view sl); bool StageOff(double now); float LastDeg(); void LoadPoses(double now); bool HasPose(std::string_view slider); float MatchNamed(RE::Actor* a, std::size_t i); std::size_t Count(); std::string SliderOf(std::size_t i); } }   // 2.7.9c
 
 namespace {
     using clk = std::chrono::steady_clock;
@@ -720,7 +720,7 @@ namespace {
             // kept with the save by RaceMenu)
             if ((key == "AnatomicaDuring" || key == "AnatomicaSwell") && (n == "Anatomica Ring" || n == "Anatomica Donut" || n == "Anatomica Rosebud" || n == "Anatomica Lips" || n == "Anatomica Pucker"))
                 return true;
-            return n.starts_with("Anatomica Bulge") || n.starts_with("Anatomica Fold") || n.starts_with("Anatomica Brest") || n.starts_with("Anatomica Breast") || n.starts_with("Anatomica Chest") || n == "Anatomica Pout" || n == "Anatomica Canal" || n == "Anatomica Gape";
+            return n.starts_with("Anatomica Bulge") || n.starts_with("Anatomica Fold") || n.starts_with("Anatomica Custom") || n.starts_with("Anatomica Stomach") || n.starts_with("Anatomica Brest") || n.starts_with("Anatomica Breast") || n.starts_with("Anatomica Chest") || n == "Anatomica Pout" || n == "Anatomica Canal" || n == "Anatomica Gape";
         }
         std::recursive_mutex g_lx;   // (the menu and the drawing pass reach these from their own threads)
 
@@ -1470,8 +1470,10 @@ namespace {
         }
         void LiftHands(RE::Actor* a) {   // (the pose hook - any thread)
             if (!a || g_failed) return;
-            std::unique_lock l(g_liftx, std::try_to_lock);
-            if (!l.owns_lock()) return;
+            // 2.7.9g: waits for the lock instead of giving up - the hands' easing holds it a moment each frame on the main thread, and a
+            // face update that came then (on another thread) put no lift on that frame: the hand and fingers flicked between lifted and
+            // not, every few frames (the jitter). Nothing here takes the other locks, so waiting cannot deadlock
+            std::unique_lock l(g_liftx);
             auto it = g_lift.find(a->GetFormID());
             if (it == g_lift.end()) return;
             auto& L = it->second;
@@ -3684,11 +3686,70 @@ namespace {
                     PoseSave::LoadPoses(now);
                     static std::unordered_map<std::string, float> poseCur;   // (actor + slider -> eased value)
                     std::map<std::string, float> best;   // (2.7.9d: a slider with several poses - the closest one)
+                    std::map<std::string, float> bestDeg;   // (2.7.9f: and how far off that closest one is)
                     for (std::size_t i = 0; i < PoseSave::Count(); ++i) {
-                        float& bw2 = best[PoseSave::SliderOf(i)];
+                        const std::string sl0 = PoseSave::SliderOf(i);
+                        float& bw2 = best[sl0];
                         bw2 = std::max(bw2, PoseSave::MatchNamed(act, i));
+                        auto [bd, nw] = bestDeg.try_emplace(sl0, 999.0f);
+                        bd->second = std::min(bd->second, PoseSave::LastDeg());
                     }
-                    for (auto& [sl, want] : best) {
+                    const bool off = PoseSave::StageOff(now);   // 2.7.9f: this stage on the off list (the Pose saver's button)
+                    // 2.7.9f: the automatic ones - his hips' bend / arms' raise, no pose file
+                    std::map<std::string, std::pair<float, float>> autoWant;   // slider -> (strength, the measure)
+                    for (std::size_t i = 0; i < PoseSave::AutoCount(); ++i) {
+                        std::string sl0; int feat = -1; float from = 0.0f, to = 1.0f;
+                        if (!PoseSave::AutoAt(i, sl0, feat, from, to)) continue;
+                        float m = 0.0f;
+                        auto* root3 = act->Get3D(false);
+                        auto pos = [&](const char* n, V& out) { auto* x = root3 ? NodeC(root3, n) : nullptr; if (!x) return false; out = V(x->world.translate); return true; };
+                        auto angle = [](V a, V b) { const float la = Len(a), lb = Len(b); if (la < 1e-3f || lb < 1e-3f) return 0.0f; return std::acos(std::clamp(Dot(a * (1.0f / la), b * (1.0f / lb)), -1.0f, 1.0f)) * 57.29578f; };
+                        auto leg = [&](bool left, int what) {   // 0 hip bend, 1 spread out to the side, 2 knee bend
+                            if (what == 0) return c.ok ? HipBendLeg(act, c, left) : 0.0f;
+                            V th, ca, ft, oth;
+                            if (!pos(left ? "NPC L Thigh [LThg]" : "NPC R Thigh [RThg]", th) || !pos(left ? "NPC L Calf [LClf]" : "NPC R Calf [RClf]", ca)) return 0.0f;
+                            if (what == 2) { if (!pos(left ? "NPC L Foot [Lft ]" : "NPC R Foot [Rft ]", ft)) return 0.0f; return angle(ca - th, ft - ca); }
+                            if (!pos(left ? "NPC R Thigh [RThg]" : "NPC L Thigh [LThg]", oth)) return 0.0f;
+                            V out = th - oth; const float lo = Len(out), lt = Len(ca - th);   // (outward: from the other hip to this one)
+                            if (lo < 1e-3f || lt < 1e-3f) return 0.0f;
+                            return std::asin(std::clamp(Dot((ca - th) * (1.0f / lt), out * (1.0f / lo)), -1.0f, 1.0f)) * 57.29578f;   // (0 straight down his side, negative across)
+                        };
+                        auto raise = [&](bool left) {   // the angle between his upper arm and straight down his chest (0 = arm by his side, 90 = level, 180 = overhead)
+                            V ua, fa, s1, nk;
+                            if (!pos(left ? "NPC L UpperArm [LUar]" : "NPC R UpperArm [RUar]", ua) || !pos(left ? "NPC L Forearm [LLar]" : "NPC R Forearm [RLar]", fa) ||
+                                !pos("NPC Spine1 [Spn1]", s1) || !pos("NPC Neck [Neck]", nk)) return 0.0f;
+                            return 180.0f - angle(fa - ua, nk - s1);
+                        };
+                        auto both = [](float l, float r, int side) { return side == 0 ? l : side == 1 ? r : 0.5f * (l + r); };
+                        if (feat <= 2) m = both(leg(true, 0), leg(false, 0), feat);
+                        else if (feat <= 5) m = both(raise(true), raise(false), feat - 3);
+                        else if (feat <= 8) m = both(leg(true, 1), leg(false, 1), feat - 6);
+                        else if (feat <= 11) m = both(leg(true, 2), leg(false, 2), feat - 9);
+                        else {   // his back curled: the bend between his pelvis's up and his spine (pelvis to neck)
+                            V pv, nk;
+                            const V up = c.u * 0.586230f + c.f * -0.810145f;
+                            m = (c.ok && pos("NPC Pelvis [Pelv]", pv) && pos("NPC Neck [Neck]", nk)) ? angle(nk - pv, up) : 0.0f;
+                        }
+                        autoWant[sl0] = { off ? 0.0f : Smooth(std::clamp((m - from) / (to - from), 0.0f, 1.0f)), m };
+                    }
+                    for (auto& [sl, aw] : autoWant) {
+                        float& cur = poseCur.try_emplace(std::format("{:08X}|{}", act->GetFormID(), sl), 0.0f).first->second;
+                        const float want = aw.first, was = cur;
+                        if (act->IsPlayerRef()) PoseSave::SetLive(sl, aw.second, want);   // (2.7.9g: for the page)
+                        cur += (want - cur) * std::min(1.0f, dt / 0.25f);
+                        if (want == 0.0f && cur < 0.01f) cur = 0.0f;
+                        if (std::abs(cur - was) > 0.005f || (cur == 0.0f && was != 0.0f))
+                            Live::Set(act, sl.c_str(), "AnatomicaDuring", cur);
+                        static std::unordered_map<std::string, double> logAtA;
+                        if (double& la = logAtA[sl]; now - la > 15.0) {
+                            la = now;
+                            logger::info("Anatomica pose match: {:08X} '{}' (automatic) - measure {:.0f} degrees, shape at {:.0f}%{}", act->GetFormID(), sl, aw.second, cur * 100.0f, off ? " (this stage is on the off list)" : "");
+                        }
+                    }
+                    for (auto& [sl, want0] : best) {
+                        if (PoseSave::IsAuto(sl)) continue;   // (an automatic one: above)
+                        const float want = (off || PoseSave::IsDisabled(sl)) ? 0.0f : want0;   // (2.7.9g: or turned off on the page)
+                        if (act->IsPlayerRef()) PoseSave::SetLive(sl, bestDeg[sl], want);
                         float& cur = poseCur.try_emplace(std::format("{:08X}|{}", act->GetFormID(), sl), 0.0f).first->second;
                         const float was = cur;
                         cur += (want - cur) * std::min(1.0f, dt / 0.25f);
@@ -3698,7 +3759,7 @@ namespace {
                         static std::unordered_map<std::string, double> logAt;   // (2.7.9d: how well each pose matches, every 15 s)
                         if (double& la = logAt[sl]; now - la > 15.0) {
                             la = now;
-                            logger::info("Anatomica pose match: {:08X} '{}' - matches {:.0f}% (shape at {:.0f}%)", act->GetFormID(), sl, want * 100.0f, cur * 100.0f);
+                            logger::info("Anatomica pose match: {:08X} '{}' - matches {:.0f}% (shape at {:.0f}%), {:.0f} degrees off its closest pose", act->GetFormID(), sl, want * 100.0f, cur * 100.0f, bestDeg[sl]);
                         }
                     }
                 }
@@ -4830,6 +4891,7 @@ namespace Engine {
         // sculpted in: his pelvis, spine, thighs and calves compared bone by bone
         struct PoseFile { std::string slider; std::unordered_map<std::string, std::array<float, 3>> e; };
         std::vector<PoseFile> g_poses; double g_posesAt = -100.0; int g_posesLogged = 0;
+        float g_lastDeg = 0.0f;   // 2.7.9f: the last match's average difference (degrees)
         RE::NiMatrix3 FromE(const std::array<float, 3>& e) {
             constexpr float k = 0.01745329252f;
             const float a = e[0] * k, b = e[1] * k, g = e[2] * k;
@@ -4867,7 +4929,7 @@ namespace Engine {
                 const std::filesystem::path pth = dir / (stem + ".yaml");
                 {
                     const std::string ls = Lower(stem);
-                    if (ls.rfind("anatomica fold", 0) != 0 && !(ls.rfind("anatomica ", 0) == 0 && (ls.find("breast") != std::string::npos || ls.find("brest") != std::string::npos || ls.find("chest") != std::string::npos))) continue;
+                    if (ls.rfind("anatomica fold", 0) != 0 && ls.rfind("anatomica custom", 0) != 0 && ls.rfind("anatomica stomach", 0) != 0 && !(ls.rfind("anatomica ", 0) == 0 && (ls.find("breast") != std::string::npos || ls.find("brest") != std::string::npos || ls.find("chest") != std::string::npos))) continue;
                 }
                 std::ifstream f(pth);
                 if (!f) continue;
@@ -4905,8 +4967,51 @@ namespace Engine {
         // judged on his thighs alone, with wide limits, comes in on every pose that bends his hips the same way
         struct ShapeCfg { std::vector<std::pair<std::string, float>> bones; float full = 8.0f, zero = 30.0f; bool set = false; };
         std::unordered_map<std::string, ShapeCfg> g_cfg;
+        // 2.7.9f: automatic ones - no pose file, a measure of his pose, faded in From .. To degrees
+        struct AutoCfg { std::string slider; int feat = -1; float from = 90.0f, to = 115.0f; };
+        std::vector<AutoCfg> g_auto;
+        // 2.7.9g: every corrective slider as one row (the Pose corrections page edits these; PoseShapes.ini keeps them):
+        // on / off, how it is decided (its pose files, or one measure of his pose) and its limits
+        constexpr int kFeats = 13;
+        const char* kFeatKey[kFeats] = { "HipL", "HipR", "Hips", "ArmL", "ArmR", "Arms", "SpreadL", "SpreadR", "Spread", "KneeL", "KneeR", "Knees", "Spine" };
+        const char* kModeName[kFeats + 1] = { "Its pose files", "Left hip's bend", "Right hip's bend", "Both hips' bend", "Left arm raised",
+            "Right arm raised", "Both arms raised", "Left leg spread", "Right leg spread", "Both legs spread", "Left knee bent", "Right knee bent",
+            "Both knees bent", "Back curled" };
+        struct Row { std::string name; bool enabled = true; int mode = 0; float from = 90.0f, to = 115.0f, full = 8.0f, zero = 30.0f; std::string bones; };
+        std::vector<Row> g_rows;
+        std::set<std::string> g_disabled;
+        constexpr int kCustom = 10;   // the blank sliders shipped for the player's own fixes ("Anatomica Custom 1" ...)
+        void ParseBones(const std::string& v, ShapeCfg& c) {
+            auto trim = [](std::string x) { const auto a = x.find_first_not_of(" \t"); const auto b = x.find_last_not_of(" \t\r"); return a == std::string::npos ? std::string() : x.substr(a, b - a + 1); };
+            c.set = true; c.bones.clear();
+            const std::string lv = Lower(trim(v));
+            if (lv.empty() || lv == "legs") { c.set = false; return; }
+            if (lv == "thighs") c.bones = { { "NPC L Thigh [LThg]", 1.0f }, { "NPC R Thigh [RThg]", 1.0f } };
+            else if (lv == "hips") c.bones = { { "NPC Pelvis [Pelv]", 1.0f }, { "NPC L Thigh [LThg]", 1.5f }, { "NPC R Thigh [RThg]", 1.5f } };
+            else if (lv == "chest") c.bones = { { "NPC Spine1 [Spn1]", 0.5f }, { "NPC Spine2 [Spn2]", 1.0f }, { "NPC L Clavicle [LClv]", 1.0f }, { "NPC R Clavicle [RClv]", 1.0f }, { "NPC L UpperArm [LUar]", 2.0f }, { "NPC R UpperArm [RUar]", 2.0f } };
+            else {
+                std::size_t st = 0;
+                while (st <= v.size()) {
+                    const auto cm = v.find(',', st);
+                    const std::string b = trim(v.substr(st, cm == std::string::npos ? std::string::npos : cm - st));
+                    if (!b.empty()) c.bones.emplace_back(b, 1.0f);
+                    if (cm == std::string::npos) break;
+                    st = cm + 1;
+                }
+            }
+        }
+        Row* RowOf(const std::string& n) { for (auto& r : g_rows) if (r.name == n) return &r; return nullptr; }
+        void Derive() {   // (the rows -> what the update reads)
+            g_cfg.clear(); g_auto.clear(); g_disabled.clear();
+            for (auto& r : g_rows) {
+                if (!r.enabled) { g_disabled.insert(r.name); continue; }
+                if (r.mode > 0) { AutoCfg a; a.slider = r.name; a.feat = r.mode - 1; a.from = r.from; a.to = std::max(r.to, r.from + 1.0f); g_auto.push_back(a); continue; }
+                ShapeCfg c; c.full = r.full; c.zero = std::max(r.zero, r.full + 1.0f); ParseBones(r.bones, c);
+                g_cfg[r.name] = c;
+            }
+        }
         void LoadCfg() {
-            g_cfg.clear();
+            g_rows.clear();
             std::ifstream f("Data\\SKSE\\Plugins\\AnatomicaMenu\\PoseShapes.ini");
             std::string line, sec;
             auto trim = [](std::string x) { const auto a = x.find_first_not_of(" \t"); const auto b = x.find_last_not_of(" \t\r"); return a == std::string::npos ? std::string() : x.substr(a, b - a + 1); };
@@ -4914,33 +5019,114 @@ namespace Engine {
                 if (const auto sc = line.find(';'); sc != std::string::npos) line = line.substr(0, sc);
                 line = trim(line);
                 if (line.empty()) continue;
-                if (line.front() == '[' && line.back() == ']') { sec = trim(line.substr(1, line.size() - 2)); continue; }
+                if (line.front() == '[' && line.back() == ']') {
+                    sec = trim(line.substr(1, line.size() - 2));
+                    if (!sec.empty() && !RowOf(sec)) { Row r; r.name = sec; g_rows.push_back(r); }
+                    continue;
+                }
                 const auto eq = line.find('=');
-                if (sec.empty() || eq == std::string::npos) continue;
+                Row* r = sec.empty() ? nullptr : RowOf(sec);
+                if (!r || eq == std::string::npos) continue;
                 const std::string k = Lower(trim(line.substr(0, eq))), v = trim(line.substr(eq + 1));
-                auto& c = g_cfg[sec];
-                if (k == "full") c.full = std::clamp(std::strtof(v.c_str(), nullptr), 0.0f, 90.0f);
-                else if (k == "zero") c.zero = std::clamp(std::strtof(v.c_str(), nullptr), 1.0f, 120.0f);
-                else if (k == "bones") {
-                    c.set = true; c.bones.clear();
-                    const std::string lv = Lower(v);
-                    if (lv == "thighs") c.bones = { { "NPC L Thigh [LThg]", 1.0f }, { "NPC R Thigh [RThg]", 1.0f } };
-                    else if (lv == "hips") c.bones = { { "NPC Pelvis [Pelv]", 1.0f }, { "NPC L Thigh [LThg]", 1.5f }, { "NPC R Thigh [RThg]", 1.5f } };
-                    else if (lv == "chest") c.bones = { { "NPC Spine1 [Spn1]", 0.5f }, { "NPC Spine2 [Spn2]", 1.0f }, { "NPC L Clavicle [LClv]", 1.0f }, { "NPC R Clavicle [RClv]", 1.0f }, { "NPC L UpperArm [LUar]", 2.0f }, { "NPC R UpperArm [RUar]", 2.0f } };
-                    else if (lv == "legs") c.set = false;
-                    else {
-                        std::size_t st = 0;
-                        while (st <= v.size()) {
-                            const auto cm = v.find(',', st);
-                            const std::string b = trim(v.substr(st, cm == std::string::npos ? std::string::npos : cm - st));
-                            if (!b.empty()) c.bones.emplace_back(b, 1.0f);
-                            if (cm == std::string::npos) break;
-                            st = cm + 1;
-                        }
+                if (k == "enabled") r->enabled = v != "0";
+                else if (k == "auto") { r->mode = 0; for (int i = 0; i < kFeats; ++i) if (Lower(v) == Lower(kFeatKey[i])) r->mode = i + 1; }
+                else if (k == "from") r->from = std::strtof(v.c_str(), nullptr);
+                else if (k == "to") r->to = std::strtof(v.c_str(), nullptr);
+                else if (k == "full") r->full = std::clamp(std::strtof(v.c_str(), nullptr), 0.0f, 90.0f);
+                else if (k == "zero") r->zero = std::clamp(std::strtof(v.c_str(), nullptr), 1.0f, 120.0f);
+                else if (k == "bones") r->bones = v;
+            }
+            for (int i = 1; i <= kCustom; ++i) {   // the blank ones - off until the player makes and turns one on
+                const std::string n = std::format("Anatomica Custom {}", i);
+                if (!RowOf(n)) { Row r; r.name = n; r.enabled = false; g_rows.push_back(r); }
+            }
+            Derive();
+            static std::size_t told = static_cast<std::size_t>(-1);   // (2.7.9f: only when it changes)
+            const std::size_t sig = g_rows.size() * 1000000 + g_auto.size() * 1000 + g_disabled.size();
+            if (sig != told) { told = sig; logger::info("Anatomica pose corrections: {} slider(s) set up - {} by a measure of his pose, {} by pose files, {} off", g_rows.size(), g_auto.size(), g_cfg.size(), g_disabled.size()); }
+        }
+        void SaveCfg() {
+            std::error_code ec; std::filesystem::create_directories("Data\\SKSE\\Plugins\\AnatomicaMenu", ec);
+            std::ofstream f("Data\\SKSE\\Plugins\\AnatomicaMenu\\PoseShapes.ini");
+            f << "; Anatomica pose corrections - each corrective slider (a shape in the body's BodySlide project, \"Anatomica ...\") and how it\n"
+                 "; comes in. The menu's Pose corrections page writes this file.\n"
+                 ";   Enabled = 1 / 0\n"
+                 ";   Auto    = HipL HipR Hips (a hip's bend: 0 standing, 90 thigh level, 120+ knee to chest) | ArmL ArmR Arms (an arm raised:\n"
+                 ";             0 by his side, 90 level, 180 overhead) | SpreadL SpreadR Spread (a leg out to the side) | KneeL KneeR Knees\n"
+                 ";             (a knee bent: 0 straight) | Spine (his back curled) - faded in from From to To degrees.\n"
+                 ";   No Auto: by its pose files in CalienteTools\\BodySlide\\PoseData (\"<slider>.yaml\", \"<slider> #2.yaml\" ...), fully on within\n"
+                 ";             Full degrees of one on average, gone by Zero; Bones = Legs (default) | Hips | Thighs | Chest | a list of bones.\n";
+            for (auto& r : g_rows) {
+                f << "\n[" << r.name << "]\nEnabled = " << (r.enabled ? 1 : 0) << "\n";
+                if (r.mode > 0) f << "Auto = " << kFeatKey[r.mode - 1] << "\nFrom = " << r.from << "\nTo = " << r.to << "\n";
+                else {
+                    f << "Full = " << r.full << "\nZero = " << r.zero << "\n";
+                    if (!r.bones.empty()) f << "Bones = " << r.bones << "\n";
+                }
+            }
+        }
+        // 2.7.9g: what each slider measured and how strongly it is on now (for the page)
+        std::unordered_map<std::string, std::pair<float, float>> g_live;
+        void SetLive(const std::string& sl, float measure, float strength) { std::lock_guard lk(g_px); g_live[sl] = { measure, strength }; }
+        bool IsDisabled(std::string_view sl) { std::lock_guard lk(g_px); return g_disabled.contains(std::string(sl)); }
+        std::size_t AutoCount() { std::lock_guard lk(g_px); return g_auto.size(); }
+        bool AutoAt(std::size_t i, std::string& sl, int& feat, float& from, float& to) {
+            std::lock_guard lk(g_px);
+            if (i >= g_auto.size()) return false;
+            sl = g_auto[i].slider; feat = g_auto[i].feat; from = g_auto[i].from; to = g_auto[i].to;
+            return true;
+        }
+        bool IsAuto(std::string_view sl) { std::lock_guard lk(g_px); for (auto& a : g_auto) if (a.slider == sl) return true; return false; }
+        // 2.7.9f: the OStim stage he is in (the last one OStim's log names), and the stages the corrections are kept off in
+        std::string OStimStage() {
+            std::string anim;
+            if (auto ld = SKSE::log::log_directory()) {
+                std::ifstream lf(*ld / "OStim.log", std::ios::binary);
+                if (lf) {
+                    lf.seekg(0, std::ios::end);
+                    const std::streamoff sz = lf.tellg();
+                    const std::streamoff from = sz > 65536 ? sz - 65536 : 0;
+                    lf.seekg(from);
+                    std::string tail(static_cast<std::size_t>(sz - from), '\0');
+                    lf.read(tail.data(), static_cast<std::streamsize>(tail.size()));
+                    const std::string key = "changed to node ";
+                    if (const auto at = tail.rfind(key); at != std::string::npos) {
+                        const auto e = tail.find_first_of("\r\n", at);
+                        anim = tail.substr(at + key.size(), e == std::string::npos ? std::string::npos : e - at - key.size());
                     }
                 }
             }
-            if (!g_cfg.empty()) logger::info("Anatomica pose saver: PoseShapes.ini - settings for {} slider(s)", g_cfg.size());
+            return anim;
+        }
+        std::set<std::string> g_off; bool g_offRead = false;
+        std::string g_stage; double g_stageAt = -100.0;
+        constexpr const char* kOffFile = "Data\\SKSE\\Plugins\\AnatomicaMenu\\PoseShapesOff.ini";
+        void ReadOff() {
+            if (g_offRead) return;
+            g_offRead = true;
+            std::ifstream f(kOffFile);
+            std::string line;
+            while (std::getline(f, line)) {
+                while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+                if (!line.empty() && line[0] != ';') g_off.insert(line);
+            }
+        }
+        void WriteOff() {
+            std::error_code ec; std::filesystem::create_directories("Data\\SKSE\\Plugins\\AnatomicaMenu", ec);
+            std::ofstream f(kOffFile);
+            f << "; Anatomica - the OStim stages its corrective shapes are kept off in (the Pose saver's button writes this)\n";
+            for (auto& x : g_off) f << x << "\n";
+        }
+        std::string Stage(double now) {
+            std::lock_guard lk(g_px);
+            if (now - g_stageAt > 2.0) { g_stageAt = now; g_stage = OStimStage(); }
+            return g_stage;
+        }
+        bool StageOff(double now) {
+            const std::string st = Stage(now);
+            std::lock_guard lk(g_px);
+            ReadOff();
+            return !st.empty() && g_off.contains(st);
         }
         bool HasPose(std::string_view slider) {
             for (auto& p : g_poses) if (p.slider == slider) return true;
@@ -4999,10 +5185,12 @@ namespace Engine {
             }
             if (wsum <= 0.0f) return 0.0f;
             const float d = sum / wsum;
+            g_lastDeg = d;   // (2.7.9f: for the log - how far off he is, in degrees)
             const float x = std::clamp((d - full) / (zero - full), 0.0f, 1.0f);
             return 1.0f - x * x * (3.0f - 2.0f * x);
         }
-        float MatchNamed(RE::Actor* a, std::size_t i) { return i < g_poses.size() ? Match(a, g_poses[i]) : 0.0f; }
+        float MatchNamed(RE::Actor* a, std::size_t i) { g_lastDeg = 999.0f; return i < g_poses.size() ? Match(a, g_poses[i]) : 0.0f; }
+        float LastDeg() { return g_lastDeg; }
         std::size_t Count() { return g_poses.size(); }
         std::string SliderOf(std::size_t i) { return i < g_poses.size() ? g_poses[i].slider : std::string(); }
         std::string Save() {
@@ -5057,23 +5245,7 @@ namespace Engine {
             std::tm tmv{}; localtime_s(&tmv, &t);
             char ts[32]; std::strftime(ts, sizeof(ts), "%Y-%m-%d %H-%M-%S", &tmv);
             // 2.7.9d: named after the animation - the OStim scene he is in (the last stage OStim's log names), if there is one
-            std::string anim;
-            if (auto ld = SKSE::log::log_directory()) {
-                std::ifstream lf(*ld / "OStim.log", std::ios::binary);
-                if (lf) {
-                    lf.seekg(0, std::ios::end);
-                    const std::streamoff sz = lf.tellg();
-                    const std::streamoff from = sz > 65536 ? sz - 65536 : 0;
-                    lf.seekg(from);
-                    std::string tail(static_cast<std::size_t>(sz - from), '\0');
-                    lf.read(tail.data(), static_cast<std::streamsize>(tail.size()));
-                    const std::string key = "changed to node ";
-                    if (const auto at = tail.rfind(key); at != std::string::npos) {
-                        const auto e = tail.find_first_of("\r\n", at);
-                        anim = tail.substr(at + key.size(), e == std::string::npos ? std::string::npos : e - at - key.size());
-                    }
-                }
-            }
+            const std::string anim = OStimStage();
             std::string name = anim.empty() ? who + " " + ts : who + " " + anim;
             for (auto& ch : name) if (std::strchr("\\/:*?\"<>|", ch)) ch = '_';
             const std::filesystem::path dir = "Data\\CalienteTools\\BodySlide\\PoseData";
@@ -5101,7 +5273,71 @@ namespace Engine {
                         "bones' turns are saved, not physics movement.");
         if (Tr::Button("Save pose")) PoseSave::g_status = PoseSave::Save();
         if (!PoseSave::g_status.empty()) Tr::TextWrapped(PoseSave::g_status.c_str());
+        {   // 2.7.9f: keep the corrective shapes off in this stage (if they look wrong here), and back on
+            const std::string st = PoseSave::OStimStage();
+            ImGuiMCP::Separator();
+            if (st.empty()) Tr::TextWrapped("Corrective shapes: no OStim stage found (they work in scenes).");
+            else {
+                bool isOff;
+                { std::lock_guard lk(PoseSave::g_px); PoseSave::ReadOff(); isOff = PoseSave::g_off.contains(st); }
+                Tr::TextWrapped(std::format("Stage: {} - corrective shapes {}", st, isOff ? "OFF here" : "on").c_str());
+                if (Tr::Button(isOff ? "Turn the corrective shapes back on for this stage" : "Turn the corrective shapes off for this stage")) {
+                    std::lock_guard lk(PoseSave::g_px);
+                    if (isOff) PoseSave::g_off.erase(st); else PoseSave::g_off.insert(st);
+                    PoseSave::WriteOff();
+                    PoseSave::g_stageAt = -100.0;
+                }
+            }
+            Tr::TextWrapped("The corrective shapes (fold, butt, chest fixes) come in by themselves in the poses that need them. If one looks "
+                            "wrong in a scene, turn them off for that stage here - it is remembered (SKSE\\Plugins\\AnatomicaMenu\\PoseShapesOff.ini).");
+        }
         return false;
+    }
+
+    // 2.7.9g: the Pose corrections page - every corrective slider, how it comes in, and the pose saver
+    void __stdcall PoseCorrectionsPage() {
+        Tr::TextWrapped("Corrective shapes fix the places where the body's skin folds or squares off badly in some poses (the game's skinning). "
+                        "Each is a slider in the body's BodySlide project, sculpted on the pose it fixes, and comes in by itself while he is in a "
+                        "pose like it - by its pose files, or by one measure of his pose (a hip's bend, an arm raised, a leg spread, a knee or his "
+                        "back bent). They need Live body shapes on (Performance).");
+        Tr::TextWrapped("Make your own: in Outfit Studio, open the body's project, load a pose saved below (Pose tab), sculpt one of the blank "
+                        "\"Anatomica Custom\" sliders (or a new slider named \"Anatomica Fold ...\") on it, save and build the body in BodySlide with "
+                        "Build Morphs. Then turn it on here and choose how it comes in.");
+        bool changed = false;
+        {
+            std::lock_guard lk(PoseSave::g_px);
+            auto& rows = PoseSave::g_rows;
+            for (auto& pf : PoseSave::g_poses)   // (sliders with pose files but no settings yet: shown with the defaults)
+                if (!PoseSave::RowOf(pf.slider)) { PoseSave::Row r; r.name = pf.slider; rows.push_back(r); }
+            for (std::size_t i = 0; i < rows.size(); ++i) {
+                auto& r = rows[i];
+                const std::string id = "###pc" + std::to_string(i);
+                std::string title = r.name + (r.enabled ? "" : "  (off)");
+                if (!Tr::CollapsingHeader((title + id + "h").c_str())) continue;
+                ImGuiMCP::Indent();
+                changed |= Tr::Checkbox(("On" + id + "e").c_str(), &r.enabled);
+                int mode = std::clamp(r.mode, 0, PoseSave::kFeats);
+                if (Tr::Combo(("Comes in by" + id + "m").c_str(), &mode, PoseSave::kModeName, PoseSave::kFeats + 1)) { r.mode = mode; changed = true; }
+                if (r.mode > 0) {
+                    changed |= Tr::SliderFloat(("Starts at" + id + "f").c_str(), &r.from, -90.0f, 180.0f, "%.0f deg");
+                    changed |= Tr::SliderFloat(("Fully on at" + id + "t").c_str(), &r.to, -90.0f, 180.0f, "%.0f deg");
+                    Tr::TextDisabled("Hips: 0 standing, 90 thigh level, 120+ knee to chest. Arms: 0 by his side, 90 level. Spread: 0 straight down, more = out "
+                                     "to the side. Knees: 0 straight. Back: 0 straight.");
+                } else {
+                    int nf = 0;
+                    for (auto& pf : PoseSave::g_poses) if (pf.slider == r.name) ++nf;
+                    Tr::TextDisabled(std::format("{} pose file(s) for it in CalienteTools\\BodySlide\\PoseData (\"{}.yaml\", \"{} #2.yaml\" ...)", nf, r.name, r.name).c_str());
+                    changed |= Tr::SliderFloat(("Fully on within" + id + "u").c_str(), &r.full, 1.0f, 60.0f, "%.0f deg of a pose");
+                    changed |= Tr::SliderFloat(("Gone at" + id + "z").c_str(), &r.zero, 5.0f, 120.0f, "%.0f deg off");
+                }
+                if (auto lv = PoseSave::g_live.find(r.name); lv != PoseSave::g_live.end())
+                    ImGuiMCP::TextUnformatted((r.mode > 0 ? std::format("Now: {:.0f} deg - the shape at {:.0f}%", lv->second.first, lv->second.second * 100.0f)
+                                                 : std::format("Now: {:.0f} deg off its closest pose - the shape at {:.0f}%", std::min(lv->second.first, 999.0f), lv->second.second * 100.0f)).c_str());
+                ImGuiMCP::Unindent();
+            }
+            if (changed) { PoseSave::SaveCfg(); PoseSave::Derive(); }
+        }
+        PoseSaverSection();
     }
 
     PerfSettings& Perf() { return g_perf; }
@@ -5117,7 +5353,7 @@ namespace Engine {
                 ImGuiMCP::EndTooltip();
             }
         };
-        if (!Tr::CollapsingHeader("Performance###anperf")) return PoseSaverSection();   // (2.7.9c: the pose saver below it)
+        if (!Tr::CollapsingHeader("Performance###anperf")) return false;   // (2.7.9g: the pose saver is on the Pose corrections page now)
         bool ch = false;
         auto& p = g_perf;
         Tr::TextWrapped("How much work Anatomica does for the men around you. The men close to someone get the fast "
@@ -5279,7 +5515,6 @@ namespace Engine {
         help("AnatomicaMenu.log: how long Anatomica's update takes, how many men got fast / slow / no updates, body "
              "rebuilds and the colour pass.");
         if (Tr::Button("Performance defaults")) { p = PerfSettings{}; ch = true; }
-        PoseSaverSection();   // 2.7.9c
         return ch;
     }
 

@@ -247,6 +247,8 @@ namespace {
     }
 }
 
+namespace Engine { void __stdcall PoseCorrectionsPage(); }   // 2.7.9g (Engine.cpp)
+
 void UI::Register() {
     if (!SKSEMenuFramework::IsInstalled()) {
         logger::warn("SKSE Menu Framework not installed - Anatomica menu disabled");
@@ -271,6 +273,7 @@ void UI::Register() {
     SKSEMenuFramework::AddSectionItem(PageName("Status"), Colour::RenderStatus);
     SKSEMenuFramework::AddSectionItem(PageName("Testing"), Colour::RenderTesting);
     SKSEMenuFramework::AddSectionItem(PageName("Jiggle"), Jiggle::Render);
+    SKSEMenuFramework::AddSectionItem(PageName("Pose corrections"), Engine::PoseCorrectionsPage);   // 2.7.9g
     SKSEMenuFramework::AddSectionItem(PageName("About"), About::Render);
     Colour::RegisterWindow();
 }
