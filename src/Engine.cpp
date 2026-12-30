@@ -752,6 +752,9 @@ namespace {
             struct Dent {
                 std::vector<std::uint32_t> idx; std::vector<std::array<std::uint16_t, 4>> bone; std::vector<std::array<float, 4>> w;
                 std::vector<RE::NiPoint3> p, d, n; std::vector<float> k; bool any = false; int ver = 0;
+                // 2.7.9o: its vertices grouped by their strongest bone, with a sphere round each group (bind space) - a frame looks only
+                // at the groups whose sphere comes near a hand (every pressable vertex was placed each frame: 2.5-4.4 ms)
+                std::vector<std::uint16_t> gBone; std::vector<RE::NiPoint3> gC; std::vector<float> gR; std::vector<std::vector<std::uint32_t>> gQ; std::size_t gFor = 0;
                 std::vector<std::uint8_t> hip;   // 2.7.9: shared by a thigh and the bones above it - the skin the hip correction moves   // (2.7.7d: n - its skin's outward direction, bind space)   // (k: how much it may be pressed - none at the hole's rim)
             };
             mutable Dent dent; mutable int litDent = -1; bool dentTried = false;
@@ -1440,6 +1443,9 @@ namespace {
             // 2.7.9i: where the wrist was drawn with the lift on (the last time it was put on), and how many frames in a row the hand
             // was read without it
             RE::NiPoint3 drawnW[2]; bool drawnOk[2]{}; int stale[2]{};
+            // 2.7.9o: each finger's turn as put on (its base's place and the turn) - so where the animation had each finger is worked
+            // out exactly, and the turn is set from that, not from the finger as drawn (it chased its own turn: the thumb jittered)
+            RE::NiPoint3 fW[2][5], fRot[2][5];
         };
         RE::NiMatrix3 AxisAngleM(const RE::NiPoint3& v) {   // 2.7.7u: (Rodrigues: a turn of |v| about v)
             RE::NiMatrix3 m;
@@ -1542,6 +1548,7 @@ namespace {
             for (int sd = 0; sd < 2; ++sd)   // 2.7.8b: then each finger turned up out of his skin at its first joint
                 for (int f = 0; f < 5; ++f) {
                     auto* fn = L.fing[sd][f].get();
+                    L.fRot[sd][f] = RE::NiPoint3{};   // 2.7.9o
                     if (!fn || !fn->parent || L.fAng[sd][f] < 1e-4f) continue;
                     const RE::NiMatrix3& P = fn->parent->world.rotate;
                     const RE::NiMatrix3 now = fn->local.rotate;
@@ -1551,6 +1558,7 @@ namespace {
                     fn->local.rotate = P.Transpose() * AxisAngleM(L.fAxis[sd][f] * L.fAng[sd][f]) * P * base;
                     L.baseF[sd][f] = base; L.wroteF[sd][f] = fn->local.rotate; L.haveF[sd][f] = true;
                     PropWorld(fn);   // (2.7.8l)
+                    L.fW[sd][f] = fn->world.translate; L.fRot[sd][f] = L.fAxis[sd][f] * L.fAng[sd][f];   // 2.7.9o
                 }
             for (int sd = 0; sd < 2; ++sd) {   // 2.7.9i: where the wrist is drawn with all of it on
                 bool on = L.applied[sd].SqrLength() > 0.0f || L.rotApplied[sd].SqrLength() > 0.0f;
@@ -1617,9 +1625,11 @@ namespace {
                             auto& ob = BallsOf(o, now);
                             auto& os = g_ownerStat[o->GetFormID()]; ++os.frames;
                             RE::NiPoint3 ap[2]{}, uS[2]{}, uR[2]{}, wW[2]{}, wR[2]{}; bool uOn[2]{};
+                            RE::NiPoint3 fW2[2][5]{}, fR2[2][5]{};   // 2.7.9o
                             { std::lock_guard l(g_liftx); if (auto it = g_lift.find(o->GetFormID()); it != g_lift.end()) for (int q = 0; q < 2; ++q) {
                                 ap[q] = it->second.applied[q]; uS[q] = it->second.uS[q]; uR[q] = it->second.uR[q]; uOn[q] = it->second.uOn[q];
                                 wW[q] = it->second.wW[q]; wR[q] = it->second.rotApplied[q];
+                                for (int f = 0; f < 5; ++f) { fW2[q][f] = it->second.fW[q][f]; fR2[q][f] = it->second.fRot[q][f]; }   // 2.7.9o
                                 // 2.7.9i: his hand as drawn now without the lift - the lift is put on in the pose hook, on other threads,
                                 // at its own moment each frame; read before it this frame, the hand was taken as lifted when it was
                                 // not: it read deeper, was lifted more, read too high the next frame and was let down - the hand and
@@ -1629,6 +1639,7 @@ namespace {
                                 if (it->second.drawnOk[q] && wq && (wq->world.translate - it->second.drawnW[q]).SqrLength() > 1e-4f) {
                                     liftStale.insert({ o->GetFormID(), q });
                                     ap[q] = RE::NiPoint3{}; uOn[q] = false; wR[q] = RE::NiPoint3{};
+                                    for (int f = 0; f < 5; ++f) fR2[q][f] = RE::NiPoint3{};
                                 }
                             } }
                             // 2.7.8g: a hand any part of which is at his schlong is left wholly to the animation - only its points there were
@@ -1666,12 +1677,15 @@ namespace {
                                     // 2.7.8b: where the animation had it - the wrist's turn and the shoulder's turn taken back off exactly
                                     // (taking the hand's lift off every ball alike was wrong once the arm turned at the shoulder: a fingertip
                                     // moves further than the wrist - the lift chased itself and his hand jittered)
-                                    RE::NiPoint3 ca = bp - ap[B.side];
-                                    if (uOn[B.side]) {
-                                        RE::NiPoint3 q2 = bp;
-                                        if (B.onHand && wR[B.side].SqrLength() > 1e-10f) q2 = wW[B.side] + AxisAngleM(wR[B.side] * -1.0f) * (q2 - wW[B.side]);
-                                        ca = uS[B.side] + AxisAngleM(uR[B.side] * -1.0f) * (q2 - uS[B.side]);
-                                    }
+                                    // 2.7.9o: taken off in the order they went on - its finger's turn, the wrist's turn, then the shoulder's
+                                    // turn or the lift (without the lift on the shoulder, the wrist's turn was left on: the hand read deeper
+                                    // than the animation had it, by its own turn)
+                                    RE::NiPoint3 q2 = bp;
+                                    if (B.finger >= 0 && B.finger < 5 && fR2[B.side][B.finger].SqrLength() > 1e-10f)
+                                        q2 = fW2[B.side][B.finger] + AxisAngleM(fR2[B.side][B.finger] * -1.0f) * (q2 - fW2[B.side][B.finger]);
+                                    if (B.onHand && wR[B.side].SqrLength() > 1e-10f) q2 = wW[B.side] + AxisAngleM(wR[B.side] * -1.0f) * (q2 - wW[B.side]);
+                                    RE::NiPoint3 ca = q2 - ap[B.side];
+                                    if (uOn[B.side]) ca = uS[B.side] + AxisAngleM(uR[B.side] * -1.0f) * (q2 - uS[B.side]);
                                     reach.push_back({bp, ca, B.r, o->GetFormID(), B.side, B.finger});
                                     ++os.balls;
                                 }
@@ -1737,7 +1751,42 @@ namespace {
                                 }
                             }
                         }
-                        if (!reach.empty()) for (std::size_t q = 0; q < D.idx.size(); ++q) {   // (2.7.9: only with a hand near)
+                        std::vector<std::uint32_t> cand;   // 2.7.9o: (only the groups near a hand)
+                        if (!reach.empty()) {
+                            if (D.gFor != D.idx.size() || D.gQ.empty()) {
+                                D.gBone.clear(); D.gC.clear(); D.gR.clear(); D.gQ.clear();
+                                std::unordered_map<std::uint16_t, std::size_t> gi;
+                                for (std::size_t q = 0; q < D.idx.size() && q < D.p.size(); ++q) {
+                                    int kb = -1; float wb = 0.0f;
+                                    for (int k = 0; k < 4; ++k) if (D.w[q][k] > wb) { wb = D.w[q][k]; kb = k; }
+                                    if (kb < 0) continue;
+                                    const std::uint16_t bn = D.bone[q][kb];
+                                    auto [g, fresh] = gi.try_emplace(bn, D.gQ.size());
+                                    if (fresh) { D.gBone.push_back(bn); D.gC.emplace_back(); D.gR.push_back(0.0f); D.gQ.emplace_back(); }
+                                    D.gQ[g->second].push_back(static_cast<std::uint32_t>(q));
+                                }
+                                for (std::size_t g = 0; g < D.gQ.size(); ++g) {
+                                    RE::NiPoint3 c{};
+                                    for (auto q : D.gQ[g]) c += D.p[q];
+                                    c = c * (1.0f / static_cast<float>(D.gQ[g].size()));
+                                    float r = 0.0f;
+                                    for (auto q : D.gQ[g]) r = std::max(r, (D.p[q] - c).Length());
+                                    D.gC[g] = c; D.gR[g] = r;
+                                }
+                                D.gFor = D.idx.size();
+                            }
+                            for (std::size_t g = 0; g < D.gQ.size(); ++g) {
+                                const auto* mg = mOf(D.gBone[g]);
+                                if (!mg) continue;
+                                const RE::NiPoint3 cw = *mg * D.gC[g];
+                                const float rw = D.gR[g] * mg->scale + 1.0f;
+                                bool nearBox = false;
+                                for (auto& [bk, bx] : boxes)
+                                    if (cw.x + rw >= bx.lo.x && cw.y + rw >= bx.lo.y && cw.z + rw >= bx.lo.z && cw.x - rw <= bx.hi.x && cw.y - rw <= bx.hi.y && cw.z - rw <= bx.hi.z) { nearBox = true; break; }
+                                if (nearBox) cand.insert(cand.end(), D.gQ[g].begin(), D.gQ[g].end());
+                            }
+                        }
+                        for (const std::uint32_t q : cand) {   // (2.7.9: only with a hand near)
                             {
                                 int kb = -1; float wb = 0.0f;
                                 for (int k = 0; k < 4; ++k) if (D.w[q][k] > wb) { wb = D.w[q][k]; kb = k; }
@@ -1928,11 +1977,11 @@ namespace {
                         // facing there): the deeper of the two
                         // (2.7.8b: the drawn hand's depth no longer added - with the animation's place worked out exactly it only fed the
                         // lift back into itself)
-                        if (reach[bi].finger >= 0 && nearDc[bi] < 1e29f && std::sqrt(nearDc[bi]) <= deepest + reach[bi].r) {   // 2.7.8b
+                        if (reach[bi].finger >= 0) {   // 2.7.8b (2.7.9o: where the animation has it - not as drawn, with its own turn on)
                             auto& fnd = fingerNeed[{reach[bi].who, reach[bi].side}];
                             const int fi2 = reach[bi].finger;
-                            fnd.pen[fi2] = std::max(fnd.pen[fi2], nearPenC[bi]);
-                            if (nearPenC[bi] > 0.0f) fnd.n[fi2] += nearNc[bi] * nearPenC[bi];
+                            fnd.pen[fi2] = std::max(fnd.pen[fi2], nearPen[bi]);
+                            if (nearPen[bi] > 0.0f) fnd.n[fi2] += nearN[bi] * nearPen[bi];
                             fnd.seen[fi2] = true;
                         }
                         if (need > 0.0f) { auto& os2 = g_ownerStat[reach[bi].who]; ++os2.touching; os2.need = std::max(os2.need, need); }
@@ -1967,19 +2016,24 @@ namespace {
                         if (!v.seen[f] || !bb.fbase[k.second][f] || !bb.ftip[k.second][f]) continue;
                         L.fing[k.second][f] = bb.fbase[k.second][f];
                         float& ang = L.fAng[k.second][f];
-                        if (v.pen[f] > 0.05f && v.n[f].SqrLength() > 1e-8f) {
-                            const RE::NiPoint3 dir = bb.ftip[k.second][f]->world.translate - bb.fbase[k.second][f]->world.translate;
+                        // 2.7.9o: the turn worked out from how deep the animation has the finger, less what the hand's lift already
+                        // takes off along his skin there - and eased to that (it was stepped up while the finger read in and down
+                        // once it read out, from the finger as drawn: it went in, out and in again - the thumb's jitter)
+                        float want = 0.0f;
+                        if (v.pen[f] > 0.0f && v.n[f].SqrLength() > 1e-8f) {
+                            RE::NiPoint3 dir = bb.ftip[k.second][f]->world.translate - bb.fbase[k.second][f]->world.translate;
+                            if (L.fRot[k.second][f].SqrLength() > 1e-10f) dir = AxisAngleM(L.fRot[k.second][f] * -1.0f) * dir;   // (as the animation has it)
                             RE::NiPoint3 nn = v.n[f]; nn.Unitize();
                             RE::NiPoint3 ax = dir.Cross(nn);
                             const float al = ax.Length(), dl = dir.Length();
-                            if (al > 1e-5f && dl > 0.5f) {
+                            const float left = v.pen[f] - std::max(0.0f, L.cur[k.second].Dot(nn));
+                            if (al > 1e-5f && dl > 0.5f && left > 0.05f) {
                                 L.fAxis[k.second][f] = ax * (1.0f / al);
-                                ang = std::min(ang + (f == 0 ? 0.3f : 0.15f) * std::atan(v.pen[f] / dl), f == 0 ? 0.5f : 0.75f);   // (2.7.8i: the thumb at its old step and up to 29 degrees - it still pressed in)   // (2.7.8h: half the step)   // (at most about 43 degrees; 2.7.8c: the thumb 17 - turned at its root it swung right out)
+                                want = std::min(std::atan(left / dl), f == 0 ? 0.5f : 0.75f);   // (the thumb at most 29 degrees, the others 43)
                             }
-                        } else if (v.pen[f] < -0.6f)   // (2.7.8h: and held while it rests on the skin - it went in, came out, let go and
-                                                        // went in again: the hand went back and forth on his leg)
-                            ang = std::max(0.0f, ang - dt * 2.0f);   // (2.7.8c: back down quicker once it is out - moving to the next pose the turn
-                                                                      // stayed on the moving hand and the fingers stood up the wrong way)
+                        }
+                        ang += (want - ang) * (want > ang ? kin : kout);
+                        if (want == 0.0f && ang < 1e-3f) ang = 0.0f;
                     }
                 }
                 for (auto it = g_lift.begin(); it != g_lift.end();) {
@@ -2285,7 +2339,8 @@ namespace {
             // where the two bones share it evenly; driven by each leg's hip bend. Kept off his groin (14 units round the schlong's
             // opening, faded in over 4): the schlong's piece lies there and must keep matching his skin
             int nFix = 0;
-            if (si && si->skinData && si->bones) {
+            constexpr bool kHipFoldShape = false;   // 2.7.9n: its shapes are not used since 2.7.8t (the sculpted Fold sliders do it) - working them out took ~300 ms, a hitch the first time live shapes started
+            if (kHipFoldShape && si && si->skinData && si->bones) {
                 const std::uint32_t nb = si->skinData->GetBoneCount();
                 int kP = -1, kL = -1, kR = -1;
                 std::vector<char> bad(nb, 0);
@@ -4541,6 +4596,7 @@ namespace {
 
     void Tick() {
         g_queued = false;
+        { static bool perfRead = false; if (!perfRead) { perfRead = true; LoadPerfIni(); } }   // 2.7.9p
         const double now = Now();
         const float dt = g_last > 0.0 ? static_cast<float>(std::min(now - g_last, 0.5)) : 0.0f;
         g_last = now;
@@ -5355,8 +5411,17 @@ namespace Engine {
             auto& rows = PoseSave::g_rows;
             for (auto& pf : PoseSave::g_poses)   // (sliders with pose files but no settings yet: shown with the defaults)
                 if (!PoseSave::RowOf(pf.slider)) { PoseSave::Row r; r.name = pf.slider; rows.push_back(r); }
+            // 2.7.9q: Anatomica's own fixes first; the ten blank sliders for your own fixes under one heading below them
+            for (int pass = 0; pass < 2; ++pass) {
+            if (pass == 1) {
+                ImGuiMCP::Spacing();
+                if (!Tr::CollapsingHeader("Your own corrective sliders (Anatomica Custom 1-10)###pccustom")) break;
+                ImGuiMCP::Indent();
+                Tr::TextDisabled("Blank and off until you sculpt one in Outfit Studio (see the note at the top).");
+            }
             for (std::size_t i = 0; i < rows.size(); ++i) {
                 auto& r = rows[i];
+                if ((r.name.rfind("Anatomica Custom", 0) == 0) != (pass == 1)) continue;
                 const std::string id = "###pc" + std::to_string(i);
                 std::string title = r.name + (r.enabled ? "" : "  (off)");
                 if (!Tr::CollapsingHeader((title + id + "h").c_str())) continue;
@@ -5381,13 +5446,58 @@ namespace Engine {
                                                  : std::format("Now: {:.0f} deg off its closest pose - the shape at {:.0f}%", std::min(lv->second.first, 999.0f), lv->second.second * 100.0f)).c_str());
                 ImGuiMCP::Unindent();
             }
+            if (pass == 1) ImGuiMCP::Unindent();
+            }
             if (changed) { PoseSave::SaveCfg(); PoseSave::Derive(); }
         }
         PoseSaverSection();
     }
 
     PerfSettings& Perf() { return g_perf; }
-    bool PerfSection() {
+    // 2.7.9p: every Performance setting kept between game starts (the ones after 2.7.2 were not: back to their defaults each start)
+    constexpr const char* kPerfIni = "Data\\SKSE\\Plugins\\AnatomicaMenu\\Performance.ini";
+    void SavePerfIni() {
+        std::error_code ec; std::filesystem::create_directories("Data\\SKSE\\Plugins\\AnatomicaMenu", ec);
+        std::ofstream f(kPerfIni);
+        const auto& p = g_perf;
+        f << "; Anatomica - Performance, Hands and the bulge's live settings (the menu writes this)\n";
+        f << "fast=" << p.fast << "\nslowWithin=" << p.slowWithin << "\nslowEvery=" << p.slowEvery << "\ndressed=" << p.dressed << "\nrebuilds=" << p.rebuilds
+          << "\ncolourSmart=" << p.colourSmart << "\ncolourFull=" << p.colourFull << "\nlog=" << p.log << "\nprofile=" << p.profile << "\ndirect=" << p.direct
+          << "\nbulgeRate=" << p.bulgeRate << "\nfitGirth=" << p.fitGirth << "\nlive=" << p.live << "\nliveScope=" << p.liveScope << "\nliveSmoothMax=" << p.liveSmoothMax
+          << "\nliveReach=" << p.liveReach << "\nliveNormals=" << p.liveNormals << "\nliveSkipTiny=" << p.liveSkipTiny << "\nliveMaxRate=" << p.liveMaxRate
+          << "\nliveJiggle=" << p.liveJiggle << "\nhandPress=" << p.handPress << "\nhandPressMax=" << p.handPressMax << "\nhandPressSoft=" << p.handPressSoft
+          << "\nhandLift=" << p.handLift << "\nhandLiftMax=" << p.handLiftMax << "\n";
+    }
+    void LoadPerfIni() {
+        std::ifstream f(kPerfIni);
+        if (!f) return;
+        auto& p = g_perf;
+        std::string line;
+        while (std::getline(f, line)) {
+            const auto eq = line.find('=');
+            if (eq == std::string::npos || line[0] == ';') continue;
+            const std::string k = line.substr(0, eq);
+            const float v = std::strtof(line.c_str() + eq + 1, nullptr);
+            if (!std::isfinite(v)) continue;
+            const bool b = v != 0.0f;
+            const int i = static_cast<int>(v);
+            if (k == "fast") p.fast = std::clamp(v, 90.0f, 700.0f); else if (k == "slowWithin") p.slowWithin = std::clamp(v, 200.0f, 4000.0f);
+            else if (k == "slowEvery") p.slowEvery = std::clamp(v, 0.2f, 2.0f); else if (k == "dressed") p.dressed = b;
+            else if (k == "rebuilds") p.rebuilds = std::clamp(i, 0, 8); else if (k == "colourSmart") p.colourSmart = b;
+            else if (k == "colourFull") p.colourFull = std::clamp(v, 30.0f, 600.0f); else if (k == "log") p.log = b; else if (k == "profile") p.profile = b;
+            else if (k == "direct") p.direct = b; else if (k == "bulgeRate") p.bulgeRate = std::clamp(i, 1, 12); else if (k == "fitGirth") p.fitGirth = b;
+            else if (k == "live") p.live = b; else if (k == "liveScope") p.liveScope = std::clamp(i, 0, 2); else if (k == "liveSmoothMax") p.liveSmoothMax = std::clamp(i, 0, 6);
+            else if (k == "liveReach") p.liveReach = std::clamp(v, 5.0f, 60.0f); else if (k == "liveNormals") p.liveNormals = b; else if (k == "liveSkipTiny") p.liveSkipTiny = b;
+            else if (k == "liveMaxRate") p.liveMaxRate = std::clamp(i, 0, 60); else if (k == "liveJiggle") p.liveJiggle = std::clamp(v, 0.0f, 1.0f);
+            else if (k == "handPress") p.handPress = b; else if (k == "handPressMax") p.handPressMax = std::clamp(v, 0.2f, 6.0f);
+            else if (k == "handPressSoft") p.handPressSoft = std::clamp(v, 0.0f, 4.0f); else if (k == "handLift") p.handLift = b;
+            else if (k == "handLiftMax") p.handLiftMax = std::clamp(v, 0.5f, 15.0f);
+        }
+    }
+    bool PerfSection() { return false; }   // 2.7.9p: (the General page drew it - its own Performance page now)
+    // 2.7.9p: the Performance page (its own page now, at the bottom of the menu) - only how much work Anatomica does; the bulge's
+    // live settings are with the bulge (During sex), the hands on their own page, the log tools on the Testing page
+    void __stdcall PerformancePage() {
         auto help = [](const char* t) {
             ImGuiMCP::SameLine();
             Tr::TextDisabled("(?)");
@@ -5399,7 +5509,6 @@ namespace Engine {
                 ImGuiMCP::EndTooltip();
             }
         };
-        if (!Tr::CollapsingHeader("Performance###anperf")) return false;   // (2.7.9g: the pose saver is on the Pose corrections page now)
         bool ch = false;
         auto& p = g_perf;
         Tr::TextWrapped("How much work Anatomica does for the men around you. The men close to someone get the fast "
@@ -5495,59 +5604,113 @@ namespace Engine {
                 }
                 help("How often the smoothest men's shapes are written. Every frame is the smoothest; 60 or 30 a second costs less "
                      "on a busy CPU (each write is about 0.1-0.3 ms of work per man) and still looks smooth.");
-                ch |= Tr::Checkbox("Lighting follows the shapes", &p.liveNormals);
-                help("The light and shine on the belly, the rim and the ring turned with the surface as it stretches, so a bulge is lit "
-                     "as a round shape instead of a flat one pushed out. Costs a little more each write. Off = the shapes move, the "
-                     "lighting stays as the body was built.");
-                {
-                    float j = p.liveJiggle * 100.0f;
-                    if (Tr::SliderFloat("Soft settle", &j, 0.0f, 100.0f, "%.0f%%")) { p.liveJiggle = j / 100.0f; ch = true; }
-                }
-                help("For the men smoothed every frame: the bulge, the rim and the ring overshoot a little and settle back like soft "
-                     "flesh. 0% = none (they follow exactly), 30% a slight give, 100% a few wobbles each stroke.");
-                {   // 2.7.9
-                    float hg = Live::g_hipGain * 100.0f;
-                    if (Tr::SliderFloat("Hip bend correction", &hg, 0.0f, 200.0f, "%.0f%%")) { Live::g_hipGain = hg / 100.0f; ch = true; }
-                }
-                help("With a leg drawn far up the skin at the front of his hip folds in (the game's skinning). This pushes it back out the way a "
-                     "real hip bends, in any pose - nothing changes standing or walking. 0% = off. (Not kept between game starts yet.)");
-                {   // 2.7.9d
-                    Live::LoadReach();
-                    float lo = Live::g_reachLow;
-                    if (Tr::SliderFloat("Bulge reach: lowest point", &lo, 60.0f, 100.0f, "%.0f units up")) { Live::g_reachLow = lo; Live::SaveReach(); }
-                    help("How far down his belly the bulge shows (live shapes). His groin crease is at about 64 units up and his navel at "
-                         "about 80. 68 = down to just above his groin (the full bulge); 82 = only above his navel. Takes effect the next time "
-                         "the game starts.");
-                    if (Tr::Checkbox("Bulge reach: keep off the sides of his belly", &Live::g_reachSides)) Live::SaveReach();
-                    help("Fades the bulge out toward his hips, so it stays in the middle of his belly. Takes effect the next time the game starts.");
-                }
-                ch |= Tr::Checkbox("Hands press into his skin", &p.handPress);   // 2.7.7 (2.7.7l: his hips, waist and thighs too)
-                help("His partners' hands and fingers push dents into his butt, hips, waist and thighs where they touch, instead of "
-                     "sinking through when an animation puts them a little too deep. The skin round the hand is drawn in with it.");
-                if (p.handPress) {
-                    ImGuiMCP::Indent();
-                    ch |= Tr::SliderFloat("Pressed in at most", &p.handPressMax, 0.2f, 6.0f, "%.1f units");
-                    help("How deep a dent can go. A hand placed deeper than this still shows through.");
-                    ch |= Tr::SliderFloat("Skin drawn in round the hand", &p.handPressSoft, 0.0f, 4.0f, "%.1f units");
-                    help("How far round the hand the skin is drawn in with the dent. 0 = only where the hand is.");
-                    ch |= Tr::Checkbox("Lift hands onto his skin", &p.handLift);   // 2.7.7f
-                    help("A hand the animation puts deeper than the dent can go is moved back out onto his skin (the whole hand, fingers and all), "
-                         "so it rests on top instead of sinking in.");
-                    if (p.handLift) ch |= Tr::SliderFloat("Lifted at most", &p.handLiftMax, 0.5f, 15.0f, "%.1f units");   // (2.7.7r: 15 - animations put hands 10+ deep)
-                    ImGuiMCP::Unindent();
-                }
-                {   // 2.7.7l
-                    bool rec; std::string st;
-                    { std::lock_guard l(Live::Detect::x); rec = Live::Detect::on; st = Live::Detect::state; }
-                    if (!rec && Tr::Button("Find what rebuilds his body (60 s)")) Live::Detect::Start();
-                    if (!st.empty()) { ImGuiMCP::SameLine(); ImGuiMCP::TextUnformatted(st.c_str()); }
-                    help("For a minute, notes everything that happens to you: things put on and taken off, your animation events, every mod "
-                         "event, spells and hits, every RaceMenu shape value that changes (with the mod's key), and every piece of you that is "
-                         "replaced. Then AnatomicaMenu.log lists what came right before your body was rebuilt, most often first. Start it "
-                         "during a scene, or wherever the belly jumps.");
-                }
                 ImGuiMCP::Unindent();
             }
+        }
+        if (Tr::Button("Performance defaults")) { p = PerfSettings{}; ch = true; }
+        if (ch) SavePerfIni();
+    }
+    // 2.7.9p: the bulge's live settings, drawn with the bulge on the During sex page
+    bool BulgeLiveSection() {
+        auto help = [](const char* t) {
+            ImGuiMCP::SameLine();
+            Tr::TextDisabled("(?)");
+            if (ImGuiMCP::IsItemHovered()) {
+                ImGuiMCP::BeginTooltip();
+                ImGuiMCP::PushTextWrapPos(ImGuiMCP::GetFontSize() * 30.0f);
+                Tr::TextUnformatted(t);
+                ImGuiMCP::PopTextWrapPos();
+                ImGuiMCP::EndTooltip();
+            }
+        };
+        bool ch = false;
+        auto& p = g_perf;
+        if (!p.live) { Tr::TextDisabled("Live body shapes are off (Performance page): the settings below need them."); return false; }
+        ImGuiMCP::Spacing();
+        Tr::TextDisabled("With live body shapes (Performance page):");
+        ch |= Tr::Checkbox("Lighting follows the shapes", &p.liveNormals);
+        help("The light and shine on the belly, the rim and the ring turned with the surface as it stretches, so a bulge is lit "
+             "as a round shape instead of a flat one pushed out. Costs a little more each write. Off = the shapes move, the "
+             "lighting stays as the body was built.");
+        {
+            float j = p.liveJiggle * 100.0f;
+            if (Tr::SliderFloat("Soft settle", &j, 0.0f, 100.0f, "%.0f%%")) { p.liveJiggle = j / 100.0f; ch = true; }
+        }
+        help("For the men smoothed every frame: the bulge, the rim and the ring overshoot a little and settle back like soft "
+             "flesh. 0% = none (they follow exactly), 30% a slight give, 100% a few wobbles each stroke.");
+        {   // 2.7.9d
+            Live::LoadReach();
+            float lo = Live::g_reachLow;
+            if (Tr::SliderFloat("Bulge reach: lowest point", &lo, 60.0f, 100.0f, "%.0f units up")) { Live::g_reachLow = lo; Live::SaveReach(); }
+            help("How far down his belly the bulge shows (live shapes). His groin crease is at about 64 units up and his navel at "
+                 "about 80. 68 = down to just above his groin (the full bulge); 82 = only above his navel. Takes effect the next time "
+                 "the game starts.");
+            if (Tr::Checkbox("Bulge reach: keep off the sides of his belly", &Live::g_reachSides)) Live::SaveReach();
+            help("Fades the bulge out toward his hips, so it stays in the middle of his belly. Takes effect the next time the game starts.");
+        }
+        if (ch) SavePerfIni();
+        return ch;
+    }
+    // 2.7.9p: the Hands page - his partners' hands on his skin
+    void __stdcall HandsPage() {
+        auto help = [](const char* t) {
+            ImGuiMCP::SameLine();
+            Tr::TextDisabled("(?)");
+            if (ImGuiMCP::IsItemHovered()) {
+                ImGuiMCP::BeginTooltip();
+                ImGuiMCP::PushTextWrapPos(ImGuiMCP::GetFontSize() * 30.0f);
+                Tr::TextUnformatted(t);
+                ImGuiMCP::PopTextWrapPos();
+                ImGuiMCP::EndTooltip();
+            }
+        };
+        bool ch = false;
+        auto& p = g_perf;
+        Tr::TextWrapped("His partners' hands and fingers on his skin: pressing small dents where they hold him, and lifted back out "
+                        "onto his skin where an animation sinks them in. They need live body shapes (Performance page).");
+        if (!p.live) Tr::TextDisabled("Live body shapes are off: hands sink in as the animation has them.");
+        ch |= Tr::Checkbox("Hands press into his skin", &p.handPress);   // 2.7.7 (2.7.7l: his hips, waist and thighs too)
+        help("His partners' hands and fingers push dents into his butt, hips, waist and thighs where they touch, instead of "
+             "sinking through when an animation puts them a little too deep. The skin round the hand is drawn in with it.");
+        if (p.handPress) {
+            ImGuiMCP::Indent();
+            ch |= Tr::SliderFloat("Pressed in at most", &p.handPressMax, 0.2f, 6.0f, "%.1f units");
+            help("How deep a dent can go. A hand placed deeper than this still shows through.");
+            ch |= Tr::SliderFloat("Skin drawn in round the hand", &p.handPressSoft, 0.0f, 4.0f, "%.1f units");
+            help("How far round the hand the skin is drawn in with the dent. 0 = only where the hand is.");
+            ch |= Tr::Checkbox("Lift hands onto his skin", &p.handLift);   // 2.7.7f
+            help("A hand the animation puts deeper than the dent can go is moved back out onto his skin (the whole hand, fingers and all), "
+                 "so it rests on top instead of sinking in.");
+            if (p.handLift) ch |= Tr::SliderFloat("Lifted at most", &p.handLiftMax, 0.5f, 15.0f, "%.1f units");   // (2.7.7r: 15 - animations put hands 10+ deep)
+            ImGuiMCP::Unindent();
+        }
+        if (ch) SavePerfIni();
+    }
+    // 2.7.9p: the log tools, on the Testing page
+    void ToolsSection() {
+        auto help = [](const char* t) {
+            ImGuiMCP::SameLine();
+            Tr::TextDisabled("(?)");
+            if (ImGuiMCP::IsItemHovered()) {
+                ImGuiMCP::BeginTooltip();
+                ImGuiMCP::PushTextWrapPos(ImGuiMCP::GetFontSize() * 30.0f);
+                Tr::TextUnformatted(t);
+                ImGuiMCP::PopTextWrapPos();
+                ImGuiMCP::EndTooltip();
+            }
+        };
+        bool ch = false;
+        auto& p = g_perf;
+        if (!Tr::CollapsingHeader("Logs for finding problems###antools")) return;
+        {   // 2.7.7l
+            bool rec; std::string st;
+            { std::lock_guard l(Live::Detect::x); rec = Live::Detect::on; st = Live::Detect::state; }
+            if (!rec && Tr::Button("Find what rebuilds his body (60 s)")) Live::Detect::Start();
+            if (!st.empty()) { ImGuiMCP::SameLine(); ImGuiMCP::TextUnformatted(st.c_str()); }
+            help("For a minute, notes everything that happens to you: things put on and taken off, your animation events, every mod "
+                 "event, spells and hits, every RaceMenu shape value that changes (with the mod's key), and every piece of you that is "
+                 "replaced. Then AnatomicaMenu.log lists what came right before your body was rebuilt, most often first. Start it "
+                 "during a scene, or wherever the belly jumps.");
         }
         ch |= Tr::Checkbox("Timing line in the log once a minute", &p.log);
         if (p.log) {
@@ -5560,8 +5723,7 @@ namespace Engine {
         }
         help("AnatomicaMenu.log: how long Anatomica's update takes, how many men got fast / slow / no updates, body "
              "rebuilds and the colour pass.");
-        if (Tr::Button("Performance defaults")) { p = PerfSettings{}; ch = true; }
-        return ch;
+        if (ch) SavePerfIni();
     }
 
     void RegisterFuncs(RE::BSScript::IVirtualMachine* vm) {

@@ -68,6 +68,15 @@ namespace Engine {
     };
     PerfSettings& Perf();
     bool PerfSection();                           // its menu section (true = changed)
+    // 2.7.9p: the menu reorganised - Performance and Hands are their own pages, the bulge's live settings are drawn on the During sex page,
+    // the log tools on the Testing page; and every Performance setting is kept between game starts (Performance.ini)
+    void __stdcall PerformancePage();
+    void __stdcall HandsPage();
+    void __stdcall PoseCorrectionsPage();
+    bool BulgeLiveSection();
+    void ToolsSection();
+    void SavePerfIni();
+    void LoadPerfIni();
     std::vector<RE::FormID> DuringIds();          // 2.6i: the men the During-sex update has seen this session
     float MorphSum(RE::Actor* a, const char* name);   // 2.5v: a body morph, all its keys added up   // 2.5v: a RaceMenu body morph (no model update)                    // the skin-blend ring is coloured here, straight on its material
 }

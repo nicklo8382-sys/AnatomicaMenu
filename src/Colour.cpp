@@ -863,23 +863,6 @@ namespace {
                 p.colourSmart = ini.GetBoolValue("Performance", "ColourOnChange", p.colourSmart);
                 p.colourFull = std::clamp(GetF(ini, "Performance", "ColourAll", p.colourFull), 30.0f, 600.0f);
                 p.log = ini.GetBoolValue("Performance", "TimingLog", p.log);
-                p.profile = ini.GetBoolValue("Performance", "TimingDetail", p.profile);
-                p.direct = ini.GetBoolValue("Performance", "DirectRim", p.direct);      // 2.7.4
-                p.fitGirth = ini.GetBoolValue("Performance", "FitGirth", p.fitGirth);   // 2.7.4
-                p.live = ini.GetBoolValue("Performance", "LiveShapes", p.live);         // 2.7.5
-                p.liveScope = std::clamp(static_cast<int>(ini.GetLongValue("Performance", "LiveSmoothFor", p.liveScope)), 0, 2);
-                p.liveSmoothMax = std::clamp(static_cast<int>(ini.GetLongValue("Performance", "LiveSmoothMax", p.liveSmoothMax)), 0, 6);
-                p.liveReach = std::clamp(GetF(ini, "Performance", "LiveReach", p.liveReach), 5.0f, 60.0f);
-                p.liveNormals = ini.GetBoolValue("Performance", "LiveLighting", p.liveNormals);
-                p.liveSkipTiny = ini.GetBoolValue("Performance", "LiveSkipTiny", p.liveSkipTiny);
-                p.liveMaxRate = std::clamp(static_cast<int>(ini.GetLongValue("Performance", "LiveMaxRate", p.liveMaxRate)), 0, 240);
-                p.liveJiggle = std::clamp(GetF(ini, "Performance", "LiveSoftSettle", p.liveJiggle), 0.0f, 1.0f);
-                p.handPress = ini.GetBoolValue("Performance", "HandPress", p.handPress);   // 2.7.7
-                p.handPressMax = std::clamp(GetF(ini, "Performance", "HandPressMax", p.handPressMax), 0.2f, 6.0f);
-                p.handPressSoft = std::clamp(GetF(ini, "Performance", "HandPressSoft", p.handPressSoft), 0.0f, 4.0f);
-                p.handLift = ini.GetBoolValue("Performance", "HandLift", p.handLift);   // 2.7.7f
-                p.handLiftMax = std::clamp(GetF(ini, "Performance", "HandLiftMax", p.handLiftMax), 0.0f, 10.0f);
-                p.bulgeRate = std::clamp(static_cast<int>(ini.GetLongValue("Performance", "BulgeRate", p.bulgeRate)), 1, 12);
             }
             g.loadDelay = GetF(ini, "Colour", "LoadDelay", g.loadDelay);
             g.scope = static_cast<int>(ini.GetLongValue("Colour", "Scope", g.scope));
@@ -1034,23 +1017,6 @@ namespace {
             ini.SetBoolValue("Performance", "ColourOnChange", p.colourSmart);
             ini.SetDoubleValue("Performance", "ColourAll", p.colourFull);
             ini.SetBoolValue("Performance", "TimingLog", p.log);
-            ini.SetBoolValue("Performance", "TimingDetail", p.profile);
-            ini.SetBoolValue("Performance", "DirectRim", p.direct);
-            ini.SetBoolValue("Performance", "FitGirth", p.fitGirth);
-            ini.SetBoolValue("Performance", "LiveShapes", p.live);
-            ini.SetLongValue("Performance", "LiveSmoothFor", p.liveScope);
-            ini.SetLongValue("Performance", "LiveSmoothMax", p.liveSmoothMax);
-            ini.SetDoubleValue("Performance", "LiveReach", p.liveReach);
-            ini.SetBoolValue("Performance", "LiveLighting", p.liveNormals);
-            ini.SetBoolValue("Performance", "LiveSkipTiny", p.liveSkipTiny);
-            ini.SetLongValue("Performance", "LiveMaxRate", p.liveMaxRate);
-            ini.SetBoolValue("Performance", "HandPress", p.handPress);
-            ini.SetDoubleValue("Performance", "HandPressMax", p.handPressMax);
-            ini.SetDoubleValue("Performance", "HandPressSoft", p.handPressSoft);
-            ini.SetBoolValue("Performance", "HandLift", p.handLift);
-            ini.SetDoubleValue("Performance", "HandLiftMax", p.handLiftMax);
-            ini.SetDoubleValue("Performance", "LiveSoftSettle", p.liveJiggle);
-            ini.SetLongValue("Performance", "BulgeRate", p.bulgeRate);
         }
         ini.SetDoubleValue("Colour", "LoadDelay", g.loadDelay);
         ini.SetLongValue("Colour", "Scope", g.scope);
@@ -3215,10 +3181,6 @@ namespace Colour {
             });
     }
     void SetMorph(RE::Actor* a, const char* morph, const char* key, float v) {
-        if (Engine::Mode() > 0) {   // 2.7.4: RaceMenu's body morph interface, no Papyrus
-            if (auto* t = SKSE::GetTaskInterface()) t->AddTask([a, m = std::string(morph), k = std::string(key), v]() { Engine::BodyMorph(a, m.c_str(), k.c_str(), v); Engine::UpdateBody(a); });
-            return;
-        }
         RE::TESObjectREFR* ref = a;
         CallStatic("NiOverride", "SetBodyMorph", ref, RE::BSFixedString(morph), RE::BSFixedString(key), v);
         CallStatic("NiOverride", "UpdateModelWeight", ref);
@@ -3399,6 +3361,8 @@ namespace Colour {
 
         }
         if (!last.empty()) { ImGuiMCP::Spacing(); Tr::TextDisabled("Last: %s", last.c_str()); }
+        ImGuiMCP::Spacing();
+        Engine::ToolsSection();   // 2.7.9p: (the log tools - from the Performance section)
     }
 
     void RegisterWindow() {
