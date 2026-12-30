@@ -1437,6 +1437,9 @@ namespace {
             RE::NiPoint3 uS[2], uR[2], wW[2]; bool uOn[2]{};
             RE::NiPointer<RE::NiAVObject> fing[2][5]; RE::NiPoint3 fAxis[2][5]; float fAng[2][5]{};
             RE::NiMatrix3 wroteF[2][5], baseF[2][5]; bool haveF[2][5]{};
+            // 2.7.9i: where the wrist was drawn with the lift on (the last time it was put on), and how many frames in a row the hand
+            // was read without it
+            RE::NiPoint3 drawnW[2]; bool drawnOk[2]{}; int stale[2]{};
         };
         RE::NiMatrix3 AxisAngleM(const RE::NiPoint3& v) {   // 2.7.7u: (Rodrigues: a turn of |v| about v)
             RE::NiMatrix3 m;
@@ -1458,6 +1461,7 @@ namespace {
         // main thread; the calls skipped elsewhere are counted for the log.
         std::thread::id g_mainTid{};
         std::atomic<long> g_lateMain{ 0 }, g_lateOther{ 0 };
+        long g_liftStaleN = 0;   // 2.7.9i: (for the log - frames a hand was read without its lift and held)
         long g_schlongBones = 0; float g_schlongNear = 1e9f;   // 2.7.8e: (the log: his schlong's bones found, the nearest hand point to its root)
         // 2.7.8l: a turned bone's world (and its children's) worked out here instead of node->Update(): Update runs the game's and
         // other mods' update code (SMP's among them) from whatever thread this is on - the "resource deadlock" crashes in SMP
@@ -1548,6 +1552,13 @@ namespace {
                     L.baseF[sd][f] = base; L.wroteF[sd][f] = fn->local.rotate; L.haveF[sd][f] = true;
                     PropWorld(fn);   // (2.7.8l)
                 }
+            for (int sd = 0; sd < 2; ++sd) {   // 2.7.9i: where the wrist is drawn with all of it on
+                bool on = L.applied[sd].SqrLength() > 0.0f || L.rotApplied[sd].SqrLength() > 0.0f;
+                for (int f = 0; f < 5 && !on; ++f) on = L.fAng[sd][f] > 1e-4f;
+                auto* w = L.wrist[sd].get();
+                L.drawnOk[sd] = on && w;
+                if (L.drawnOk[sd]) L.drawnW[sd] = w->world.translate;
+            }
         }
         // 2.7.7g: only for a man in a scene, and never his own hands - standing after the scene, his hands by his sides reached
         // into his butt and thighs: dents every frame (2,400 vertices, 5.8 ms) and his own hands pushed 4 units out - the prints
@@ -1584,6 +1595,7 @@ namespace {
             }
             const float mx = std::clamp(g_perf.handPressMax, 0.2f, 6.0f), soft = std::clamp(g_perf.handPressSoft, 0.0f, 4.0f);
             auto ss = [](float x) { x = std::clamp(x, 0.0f, 1.0f); return x * x * (3.0f - 2.0f * x); };
+            std::set<std::pair<RE::FormID, int>> liftStale;   // 2.7.9i: hands read this frame without their lift (see below)
             std::map<std::pair<RE::FormID, int>, std::pair<float, RE::NiPoint3>> liftNeed;   // 2.7.7f: (most past the dent, which way)
             std::map<std::pair<RE::FormID, int>, std::pair<float, float>> liftSum;           // 2.7.8j: (sum of each point's need, sum of its square)
             struct FingerNeed { float pen[5]{ -1e9f, -1e9f, -1e9f, -1e9f, -1e9f }; RE::NiPoint3 n[5]; bool seen[5]{}; };
@@ -1607,7 +1619,18 @@ namespace {
                             RE::NiPoint3 ap[2]{}, uS[2]{}, uR[2]{}, wW[2]{}, wR[2]{}; bool uOn[2]{};
                             { std::lock_guard l(g_liftx); if (auto it = g_lift.find(o->GetFormID()); it != g_lift.end()) for (int q = 0; q < 2; ++q) {
                                 ap[q] = it->second.applied[q]; uS[q] = it->second.uS[q]; uR[q] = it->second.uR[q]; uOn[q] = it->second.uOn[q];
-                                wW[q] = it->second.wW[q]; wR[q] = it->second.rotApplied[q]; } }
+                                wW[q] = it->second.wW[q]; wR[q] = it->second.rotApplied[q];
+                                // 2.7.9i: his hand as drawn now without the lift - the lift is put on in the pose hook, on other threads,
+                                // at its own moment each frame; read before it this frame, the hand was taken as lifted when it was
+                                // not: it read deeper, was lifted more, read too high the next frame and was let down - the hand and
+                                // fingers went back and forth. Read without it, it is the animation's place as it is, and that
+                                // frame's lift is held as it was (below)
+                                auto* wq = it->second.wrist[q].get();
+                                if (it->second.drawnOk[q] && wq && (wq->world.translate - it->second.drawnW[q]).SqrLength() > 1e-4f) {
+                                    liftStale.insert({ o->GetFormID(), q });
+                                    ap[q] = RE::NiPoint3{}; uOn[q] = false; wR[q] = RE::NiPoint3{};
+                                }
+                            } }
                             // 2.7.8g: a hand any part of which is at his schlong is left wholly to the animation - only its points there were
                             // left, and the rest of it (wrist, palm on his thigh) was lifted and turned: the lift moved the whole arm and
                             // pulled the hand off his schlong, a handjob could never close
@@ -1937,6 +1960,7 @@ namespace {
                 for (auto& [k, v] : fingerNeed) {   // 2.7.8b: each finger turned up out of his skin at its first joint, a step at a time
                     auto* o = RE::TESForm::LookupByID<RE::Actor>(k.first);
                     if (!o) continue;
+                    if (liftStale.contains(k)) if (auto li = g_lift.find(k.first); li != g_lift.end() && li->second.stale[k.second] < 3) continue;   // 2.7.9i: (held)
                     auto& bb = BallsOf(o, now);
                     auto& L = g_lift[k.first];
                     for (int f = 0; f < 5; ++f) {
@@ -1961,7 +1985,18 @@ namespace {
                 for (auto it = g_lift.begin(); it != g_lift.end();) {
                     auto& L = it->second;
                     bool live = false;
+                    bool held[2]{};
                     for (int sd = 0; sd < 2; ++sd) {
+                        // 2.7.9i: read without its lift this frame (above): held as it is - up to 3 frames in a row, then worked out from the
+                        // animation's place as read (in case the lift is never on when it is read)
+                        if (liftStale.contains({ it->first, sd })) {
+                            if (L.stale[sd] < 3) {
+                                ++L.stale[sd]; held[sd] = true; ++g_liftStaleN;
+                                if (L.cur[sd].SqrLength() > 0.0f || L.applied[sd].SqrLength() > 0.0f || L.rot[sd].SqrLength() > 0.0f) live = true;
+                                continue;
+                            }
+                        } else
+                            L.stale[sd] = 0;
                         RE::NiPoint3 want{};
                         if (auto f = liftNeed.find({it->first, sd}); f != liftNeed.end() && lmax > 0.0f) {
                             const float dl = f->second.second.Length();
@@ -2015,7 +2050,7 @@ namespace {
                         if (L.cur[sd].SqrLength() > 0.0f || L.applied[sd].SqrLength() > 0.0f) live = true;
                         g_liftMost = std::max(g_liftMost, L.cur[sd].Length());
                     }
-                    for (int sd = 0; sd < 2; ++sd) for (int f = 0; f < 5; ++f) if (L.fAng[sd][f] > 1e-4f) { live = true; if (!fingerNeed.contains({it->first, sd})) L.fAng[sd][f] = std::max(0.0f, L.fAng[sd][f] - dt * 3.0f); }   // 2.7.8b (2.7.8c: quicker)
+                    for (int sd = 0; sd < 2; ++sd) for (int f = 0; f < 5; ++f) if (L.fAng[sd][f] > 1e-4f) { live = true; if (!held[sd] && !fingerNeed.contains({it->first, sd})) L.fAng[sd][f] = std::max(0.0f, L.fAng[sd][f] - dt * 3.0f); }   // 2.7.8b (2.7.8c: quicker)
                     if (live) ++g_liftFrames;
                     if (!live) it = g_lift.erase(it); else ++it;
                 }
@@ -3052,7 +3087,7 @@ namespace {
                         g_ownerStat.clear();
                     }
                     if (g_liftFrames)   // 2.7.7f
-                        logger::info("Anatomica live shapes: hands lifted onto his skin on {} frames, by {:.2f} at most ({} hand points at his schlong left as they are; his schlong's bones found {}, nearest hand point to its root {:.1f}; late lift on the main thread {} times, on other threads {})", g_liftFrames, g_liftMost, g_atSchlong, g_schlongBones, g_schlongNear, g_lateMain.exchange(0), g_lateOther.exchange(0));
+                        logger::info("Anatomica live shapes: hands lifted onto his skin on {} frames, by {:.2f} at most ({} hand points at his schlong left as they are; his schlong's bones found {}, nearest hand point to its root {:.1f}; late lift on the main thread {} times, on other threads {}; read without it and held {} times - 2.7.9i)", g_liftFrames, g_liftMost, g_atSchlong, g_schlongBones, g_schlongNear, g_lateMain.exchange(0), g_lateOther.exchange(0), std::exchange(g_liftStaleN, 0L));
                     if (g_vChanged || g_vKept || g_fullN)
                         logger::info("Anatomica live shapes: sent - {:.1f} MB in small sends ({} vertices changed, {} more moved too little and were kept as they were), {:.1f} MB in {} whole-region sends (after a rebuild, or every 120)",
                                      g_deltaB / 1048576.0, g_vChanged, g_vKept, g_fullB / 1048576.0, g_fullN);
@@ -3670,7 +3705,7 @@ namespace {
                     if (std::abs(cur - was) > 0.005f || (want == 0.0f && cur != 0.0f && cur < 0.01f)) {
                         if (want == 0.0f && cur < 0.01f) cur = 0.0f;
                         if (!PoseSave::HasPose(side ? "Anatomica Fold R" : "Anatomica Fold L"))   // (2.7.9c: one with a pose file is matched by pose below)
-                            Live::Set(act, side ? "Anatomica Fold R" : "Anatomica Fold L", "AnatomicaDuring", cur);   // (2.7.9b: the sculpted shapes)
+                            if (!SetMorph(act, side ? "Anatomica Fold R" : "Anatomica Fold L", "AnatomicaDuring", cur)) update = true;   // (2.7.9b: the sculpted shapes; 2.7.9h: RaceMenu with live shapes off)
                     }
                 }
                 {
@@ -3678,7 +3713,7 @@ namespace {
                     const float both = 0.5f * (s.hipFixL + s.hipFixR);
                     auto [fi, fresh] = foldSent.try_emplace(act->GetFormID(), -1.0f);
                     if (!PoseSave::HasPose("Anatomica Fold") && (fresh || std::abs(both - fi->second) > 0.005f || (both == 0.0f && fi->second != 0.0f))) {
-                        Live::Set(act, "Anatomica Fold", "AnatomicaDuring", both);
+                        if (!SetMorph(act, "Anatomica Fold", "AnatomicaDuring", both)) update = true;   // (2.7.9h)
                         fi->second = both;
                     }
                 }
@@ -3739,7 +3774,7 @@ namespace {
                         cur += (want - cur) * std::min(1.0f, dt / 0.25f);
                         if (want == 0.0f && cur < 0.01f) cur = 0.0f;
                         if (std::abs(cur - was) > 0.005f || (cur == 0.0f && was != 0.0f))
-                            Live::Set(act, sl.c_str(), "AnatomicaDuring", cur);
+                            if (!SetMorph(act, sl.c_str(), "AnatomicaDuring", cur)) update = true;   // (2.7.9h: RaceMenu, slower, with live shapes off)
                         static std::unordered_map<std::string, double> logAtA;
                         if (double& la = logAtA[sl]; now - la > 15.0) {
                             la = now;
@@ -3755,7 +3790,7 @@ namespace {
                         cur += (want - cur) * std::min(1.0f, dt / 0.25f);
                         if (want == 0.0f && cur < 0.01f) cur = 0.0f;
                         if (std::abs(cur - was) > 0.005f || (cur == 0.0f && was != 0.0f))
-                            Live::Set(act, sl.c_str(), "AnatomicaDuring", cur);
+                            if (!SetMorph(act, sl.c_str(), "AnatomicaDuring", cur)) update = true;   // (2.7.9h: RaceMenu, slower, with live shapes off)
                         static std::unordered_map<std::string, double> logAt;   // (2.7.9d: how well each pose matches, every 15 s)
                         if (double& la = logAt[sl]; now - la > 15.0) {
                             la = now;
@@ -5299,9 +5334,12 @@ namespace Engine {
         Tr::TextWrapped("Corrective shapes fix the places where the body's skin folds or squares off badly in some poses (the game's skinning). "
                         "Each is a slider in the body's BodySlide project, sculpted on the pose it fixes, and comes in by itself while he is in a "
                         "pose like it - by its pose files, or by one measure of his pose (a hip's bend, an arm raised, a leg spread, a knee or his "
-                        "back bent). They need Live body shapes on (Performance).");
-        Tr::TextWrapped("Make your own: in Outfit Studio, open the body's project, load a pose saved below (Pose tab), sculpt one of the blank "
-                        "\"Anatomica Custom\" sliders (or a new slider named \"Anatomica Fold ...\") on it, save and build the body in BodySlide with "
+                        "back bent). Best with Live body shapes on (Performance) - with it off RaceMenu puts them on, which rebuilds his body as they change.");
+        if (!Live::On())   // 2.7.9h
+            Tr::TextWrapped("Live body shapes are off: the corrections go through RaceMenu now (slower).");
+        Tr::TextWrapped("Make your own: in Outfit Studio, open the body's project, load a pose saved below (Pose tab), make a new slider named "
+                        "\"Anatomica Custom 1\" to \"Anatomica Custom 10\" (as listed below - Outfit Studio keeps a slider only once it has a sculpt) "
+                        "or \"Anatomica Fold ...\", sculpt it on that pose, save and build the body in BodySlide with "
                         "Build Morphs. Then turn it on here and choose how it comes in.");
         bool changed = false;
         {
