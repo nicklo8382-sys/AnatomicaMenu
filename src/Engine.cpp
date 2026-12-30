@@ -2110,6 +2110,23 @@ namespace {
         // Two passes of a 3-unit average over the vertices round each one (zeros round the shape included, so it spreads onto the
         // skin round it), then raised back towards its old height (at most 1.4x): their steepest rise falls from 2.4-3.0 to 0.8-1.2.
         // The smoothed set is a new copy kept for the session (the old one stays as it was: the draw thread may be reading it).
+        // 2.7.9d: how low on his belly the bulge reaches (kept in its own file; read when a body's shapes are first prepared)
+        float g_reachLow = 68.0f; bool g_reachSides = false, g_reachRead = false;
+        void LoadReach() {
+            if (g_reachRead) return;
+            g_reachRead = true;
+            std::ifstream f("Data\\SKSE\\Plugins\\AnatomicaMenu\\BulgeReach.ini");
+            std::string line;
+            while (std::getline(f, line)) {
+                if (line.rfind("Low=", 0) == 0) g_reachLow = std::clamp(std::strtof(line.c_str() + 4, nullptr), 60.0f, 100.0f);
+                if (line.rfind("Sides=", 0) == 0) g_reachSides = line.size() > 6 && line[6] == '1';
+            }
+        }
+        void SaveReach() {
+            std::error_code ec; std::filesystem::create_directories("Data\\SKSE\\Plugins\\AnatomicaMenu", ec);
+            std::ofstream f("Data\\SKSE\\Plugins\\AnatomicaMenu\\BulgeReach.ini");
+            f << "; Anatomica live shapes - how low on his belly the bulge reaches (the menu writes this)\nLow=" << g_reachLow << "\nSides=" << (g_reachSides ? 1 : 0) << "\n";
+        }
         const ShapeMorphs* Smoothed(const ShapeMorphs* m, RE::NiSkinPartition* sp, RE::NiSkinInstance* si) {
             static std::mutex mx;
             static std::unordered_map<const ShapeMorphs*, std::unique_ptr<ShapeMorphs>> done;
@@ -2200,8 +2217,10 @@ namespace {
             // (his groin's crease is at about 64, his navel near 80)
             int nMasked = 0;
             {
-                constexpr float kFrom = 82.0f, kFull = 90.0f;   // (2.7.8t: was 68-76 - now only above his navel, away from the fold)
-                constexpr float kSideFull = 9.0f, kSideOff = 14.0f;   // 2.7.8t: and off the sides of his belly toward his hips
+                // (2.7.9d: from the menu - "Bulge reach"; 2.7.8t had it at 82-90 and off his sides, 2.7.8o at 68-76)
+                LoadReach();
+                const float kFrom = g_reachLow, kFull = g_reachLow + 8.0f;
+                const float kSideFull = g_reachSides ? 9.0f : 1000.0f, kSideOff = g_reachSides ? 14.0f : 1001.0f;
                 for (auto& [nm, mo] : *copy) {
                     if (nm.rfind("Anatomica Bulge", 0) != 0 || mo.idx.empty()) continue;
                     std::size_t w = 0;
@@ -3664,15 +3683,23 @@ namespace {
                 {   // 2.7.9c: the fold sliders with a pose file - each by how close his pose is to the one it was sculpted in
                     PoseSave::LoadPoses(now);
                     static std::unordered_map<std::string, float> poseCur;   // (actor + slider -> eased value)
+                    std::map<std::string, float> best;   // (2.7.9d: a slider with several poses - the closest one)
                     for (std::size_t i = 0; i < PoseSave::Count(); ++i) {
-                        const std::string sl = PoseSave::SliderOf(i);
-                        const float want = PoseSave::MatchNamed(act, i);
+                        float& bw2 = best[PoseSave::SliderOf(i)];
+                        bw2 = std::max(bw2, PoseSave::MatchNamed(act, i));
+                    }
+                    for (auto& [sl, want] : best) {
                         float& cur = poseCur.try_emplace(std::format("{:08X}|{}", act->GetFormID(), sl), 0.0f).first->second;
                         const float was = cur;
                         cur += (want - cur) * std::min(1.0f, dt / 0.25f);
                         if (want == 0.0f && cur < 0.01f) cur = 0.0f;
                         if (std::abs(cur - was) > 0.005f || (cur == 0.0f && was != 0.0f))
                             Live::Set(act, sl.c_str(), "AnatomicaDuring", cur);
+                        static std::unordered_map<std::string, double> logAt;   // (2.7.9d: how well each pose matches, every 15 s)
+                        if (double& la = logAt[sl]; now - la > 15.0) {
+                            la = now;
+                            logger::info("Anatomica pose match: {:08X} '{}' - matches {:.0f}% (shape at {:.0f}%)", act->GetFormID(), sl, want * 100.0f, cur * 100.0f);
+                        }
                     }
                 }
             }
@@ -4802,15 +4829,15 @@ namespace Engine {
         // saved with the pose saver or in Outfit Studio) makes that slider fade in by how close his pose is to the one it was
         // sculpted in: his pelvis, spine, thighs and calves compared bone by bone
         struct PoseFile { std::string slider; std::unordered_map<std::string, std::array<float, 3>> e; };
-        std::vector<PoseFile> g_poses; double g_posesAt = -100.0;
+        std::vector<PoseFile> g_poses; double g_posesAt = -100.0; int g_posesLogged = 0;
         RE::NiMatrix3 FromE(const std::array<float, 3>& e) {
             constexpr float k = 0.01745329252f;
             const float a = e[0] * k, b = e[1] * k, g = e[2] * k;
             const float ca = std::cos(a), sa = std::sin(a), cb = std::cos(b), sb = std::sin(b), cg = std::cos(g), sg = std::sin(g);
-            RE::NiMatrix3 R;   // Rz(g) * Ry(b) * Rx(a)
-            R.entry[0][0] = cg * cb; R.entry[0][1] = cg * sb * sa - sg * ca; R.entry[0][2] = cg * sb * ca + sg * sa;
-            R.entry[1][0] = sg * cb; R.entry[1][1] = sg * sb * sa + cg * ca; R.entry[1][2] = sg * sb * ca - cg * sa;
-            R.entry[2][0] = -sb;     R.entry[2][1] = cb * sa;                R.entry[2][2] = cb * ca;
+            RE::NiMatrix3 R;   // Rx(a) * Ry(b) * Rz(g) (2.7.9d: as Outfit Studio reads "exyz")
+            R.entry[0][0] = cb * cg;                R.entry[0][1] = -cb * sg;               R.entry[0][2] = sb;
+            R.entry[1][0] = sa * sb * cg + ca * sg; R.entry[1][1] = -sa * sb * sg + ca * cg; R.entry[1][2] = -sa * cb;
+            R.entry[2][0] = -ca * sb * cg + sa * sg; R.entry[2][1] = ca * sb * sg + sa * cg; R.entry[2][2] = ca * cb;
             return R;
         }
         void LoadPoses(double now) {
@@ -4819,10 +4846,23 @@ namespace Engine {
             std::vector<PoseFile> got;
             std::error_code ec;
             const std::filesystem::path dir = "Data\\CalienteTools\\BodySlide\\PoseData";
+            // 2.7.9d: the files to look for - those listed in the folder, and (the folder listing can come back empty through Mod
+            // Organizer) one named after each Anatomica shape the body's .tri files hold, opened by name
+            std::set<std::string> stems;
+            int listed = 0;
             for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
                 const auto& pth = it->path();
                 if (Lower(pth.extension().string()) != ".yaml") continue;
-                const std::string stem = pth.stem().string();
+                stems.insert(pth.stem().string()); ++listed;
+            }
+            {
+                std::lock_guard tl(Live::g_tm);
+                for (auto& [tri, shapes] : Live::g_tri)
+                    for (auto& [sh, morphs] : shapes)
+                        for (auto& [mn, mo] : morphs) { stems.insert(mn); for (int k = 2; k <= 6; ++k) stems.insert(std::format("{} #{}", mn, k)); }
+            }
+            for (const std::string& stem : stems) {
+                const std::filesystem::path pth = dir / (stem + ".yaml");
                 {
                     const std::string ls = Lower(stem);
                     if (ls.rfind("anatomica fold", 0) != 0 && !(ls.rfind("anatomica ", 0) == 0 && (ls.find("breast") != std::string::npos || ls.find("brest") != std::string::npos || ls.find("chest") != std::string::npos))) continue;
@@ -4830,6 +4870,8 @@ namespace Engine {
                 std::ifstream f(pth);
                 if (!f) continue;
                 PoseFile pf; pf.slider = stem;
+                if (const auto hp = stem.rfind(" #"); hp != std::string::npos && hp + 2 < stem.size() && std::isdigit(static_cast<unsigned char>(stem[hp + 2])))
+                    pf.slider = stem.substr(0, hp);   // (2.7.9d: "<slider> #2.yaml" - a second pose for the same slider)
                 std::string line, bone;
                 while (std::getline(f, line)) {
                     if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -4847,7 +4889,13 @@ namespace Engine {
                 }
                 if (!pf.e.empty()) got.push_back(std::move(pf));
             }
-            if (got.size() != g_poses.size()) logger::info("Anatomica pose saver: {} fold slider pose(s) found in PoseData", got.size());
+            if (got.size() != g_poses.size() || g_posesLogged < 1) {
+                ++g_posesLogged;
+                std::string names;
+                for (auto& g : got) names += (names.empty() ? "" : ", ") + g.slider;
+                logger::info("Anatomica pose saver: {} fold slider pose(s) found in PoseData ({}){} - {} .yaml file(s) listed in the folder",
+                             got.size(), names.empty() ? "none" : names, ec ? " (the folder could not be listed)" : "", listed);
+            }
             g_poses = std::move(got);
         }
         bool HasPose(std::string_view slider) {
@@ -4889,10 +4937,10 @@ namespace Engine {
                 if (auto fi = pf.e.find(bn); fi != pf.e.end()) fe = fi->second;
                 const RE::NiMatrix3 F = FromE(fe);
                 const RE::NiMatrix3& Lr = rt->second; const RE::NiMatrix3 Lp = n->local.rotate;
-                float tr = 0.0f;   // trace(E^T F), E = Lp^T Lr
+                float tr = 0.0f;   // trace(E^T F), E = Lr^T Lp (as the saver writes it)
                 for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) {
                     float e = 0.0f;
-                    for (int k = 0; k < 3; ++k) e += Lp.entry[k][r] * Lr.entry[k][c];
+                    for (int k = 0; k < 3; ++k) e += Lr.entry[k][r] * Lp.entry[k][c];
                     tr += e * F.entry[r][c];
                 }
                 const float ang = std::acos(std::clamp((tr - 1.0f) * 0.5f, -1.0f, 1.0f)) * 57.29578f;
@@ -4926,20 +4974,25 @@ namespace Engine {
             std::function<void(RE::NiAVObject*)> walk = [&](RE::NiAVObject* n) {
                 if (!n) return;
                 const char* nm = n->name.c_str();
-                if (nm && *nm) {
+                // (2.7.9d: the body's own bones only - not his whole-body turn (the root, NPC COM: it laid the pose on its side in Outfit
+                // Studio), nor the scale, weapon and physics helper nodes)
+                const bool body = nm && n != root && std::strncmp(nm, "NPC ", 4) == 0 && std::strcmp(nm, "NPC COM [COM ]") != 0 && std::strcmp(nm, "NPC Root [Root]") != 0;
+                if (body) {
                     if (auto it = g_rest.find(nm); it != g_rest.end()) {
                         const RE::NiMatrix3& Lr = it->second;
                         const RE::NiMatrix3 Lp = n->local.rotate;
-                        RE::NiMatrix3 E;   // (the turn Outfit Studio wants: posed transposed times rest)
+                        RE::NiMatrix3 E;   // (the turn Outfit Studio wants)
                         for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) {
                             float s = 0.0f;
-                            for (int k = 0; k < 3; ++k) s += Lp.entry[k][r] * Lr.entry[k][c];
+                            for (int k = 0; k < 3; ++k) s += Lr.entry[k][r] * Lp.entry[k][c];   // (rest transposed times posed - the bone's own frame. 2.7.9d: the pose file holds the opposite turn to what Outfit Studio's Pose sliders show - a file thigh rx of -55 is the slider's +0.96, knee forward)
                             E.entry[r][c] = s;
                         }
                         constexpr float kDeg = 57.29577951f;
-                        const float rx = std::atan2(E.entry[2][1], E.entry[2][2]) * kDeg;
-                        const float ry = std::asin(std::clamp(-E.entry[2][0], -1.0f, 1.0f)) * kDeg;
-                        const float rz = std::atan2(E.entry[1][0], E.entry[0][0]) * kDeg;
+                        // (2.7.9d: "exyz" is x, then y, then z about the turned axes: E = Rx * Ry * Rz - found from Outfit Studio's sliders,
+                        // which show the opposite turn as a rotation vector)
+                        const float rx = std::atan2(-E.entry[1][2], E.entry[2][2]) * kDeg;
+                        const float ry = std::asin(std::clamp(E.entry[0][2], -1.0f, 1.0f)) * kDeg;
+                        const float rz = std::atan2(-E.entry[0][1], E.entry[0][0]) * kDeg;
                         out[nm] = { std::abs(rx) < 0.005f ? 0.0f : rx, std::abs(ry) < 0.005f ? 0.0f : ry, std::abs(rz) < 0.005f ? 0.0f : rz };
                     }
                 }
@@ -5105,6 +5158,16 @@ namespace Engine {
                 }
                 help("With a leg drawn far up the skin at the front of his hip folds in (the game's skinning). This pushes it back out the way a "
                      "real hip bends, in any pose - nothing changes standing or walking. 0% = off. (Not kept between game starts yet.)");
+                {   // 2.7.9d
+                    Live::LoadReach();
+                    float lo = Live::g_reachLow;
+                    if (Tr::SliderFloat("Bulge reach: lowest point", &lo, 60.0f, 100.0f, "%.0f units up")) { Live::g_reachLow = lo; Live::SaveReach(); }
+                    help("How far down his belly the bulge shows (live shapes). His groin crease is at about 64 units up and his navel at "
+                         "about 80. 68 = down to just above his groin (the full bulge); 82 = only above his navel. Takes effect the next time "
+                         "the game starts.");
+                    if (Tr::Checkbox("Bulge reach: keep off the sides of his belly", &Live::g_reachSides)) Live::SaveReach();
+                    help("Fades the bulge out toward his hips, so it stays in the middle of his belly. Takes effect the next time the game starts.");
+                }
                 ch |= Tr::Checkbox("Hands press into his skin", &p.handPress);   // 2.7.7 (2.7.7l: his hips, waist and thighs too)
                 help("His partners' hands and fingers push dents into his butt, hips, waist and thighs where they touch, instead of "
                      "sinking through when an animation puts them a little too deep. The skin round the hand is drawn in with it.");
