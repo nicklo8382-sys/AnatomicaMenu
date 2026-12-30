@@ -2149,6 +2149,7 @@ namespace {
         // The smoothed set is a new copy kept for the session (the old one stays as it was: the draw thread may be reading it).
         // 2.7.9d: how low on his belly the bulge reaches (kept in its own file; read when a body's shapes are first prepared)
         float g_reachLow = 68.0f; bool g_reachSides = false, g_reachRead = false;
+        bool g_reachSoften = true, g_reachMask = true;   // 2.7.9l: (tests - BulgeReach.ini Soften=0 / Mask=0: the live bulge as drawn, not widened / not faded below Low)
         void LoadReach() {
             if (g_reachRead) return;
             g_reachRead = true;
@@ -2157,19 +2158,23 @@ namespace {
             while (std::getline(f, line)) {
                 if (line.rfind("Low=", 0) == 0) g_reachLow = std::clamp(std::strtof(line.c_str() + 4, nullptr), 60.0f, 100.0f);
                 if (line.rfind("Sides=", 0) == 0) g_reachSides = line.size() > 6 && line[6] == '1';
+                if (line.rfind("Soften=", 0) == 0) g_reachSoften = !(line.size() > 7 && line[7] == '0');
+                if (line.rfind("Mask=", 0) == 0) g_reachMask = !(line.size() > 5 && line[5] == '0');
             }
         }
         void SaveReach() {
             std::error_code ec; std::filesystem::create_directories("Data\\SKSE\\Plugins\\AnatomicaMenu", ec);
             std::ofstream f("Data\\SKSE\\Plugins\\AnatomicaMenu\\BulgeReach.ini");
-            f << "; Anatomica live shapes - how low on his belly the bulge reaches (the menu writes this)\nLow=" << g_reachLow << "\nSides=" << (g_reachSides ? 1 : 0) << "\n";
+            f << "; Anatomica live shapes - how low on his belly the bulge reaches (the menu writes this)\nLow=" << g_reachLow << "\nSides=" << (g_reachSides ? 1 : 0) << "\nSoften=" << (g_reachSoften ? 1 : 0) << "\nMask=" << (g_reachMask ? 1 : 0) << "\n";
         }
         const ShapeMorphs* Smoothed(const ShapeMorphs* m, RE::NiSkinPartition* sp, RE::NiSkinInstance* si) {
             static std::mutex mx;
             static std::unordered_map<const ShapeMorphs*, std::unique_ptr<ShapeMorphs>> done;
             std::lock_guard l(mx);
             if (auto it = done.find(m); it != done.end()) return it->second ? it->second.get() : m;
+            LoadReach();
             auto soften = [](const std::string& nm) {
+                if (!g_reachSoften) return false;   // 2.7.9l
                 // (2.7.8k: the heads too - the bulge moves by fading one head out as the next fades in, and two narrow heads at half
                 // each, a few units apart, showed as two separate lumps with a dip between; widened, they overlap and read as one)
                 return nm.rfind("Anatomica Bulge", 0) == 0 && nm.find("Knot") == std::string::npos && nm.find("Belly") == std::string::npos;
@@ -2259,7 +2264,7 @@ namespace {
                 const float kFrom = g_reachLow, kFull = g_reachLow + 8.0f;
                 const float kSideFull = g_reachSides ? 9.0f : 1000.0f, kSideOff = g_reachSides ? 14.0f : 1001.0f;
                 for (auto& [nm, mo] : *copy) {
-                    if (nm.rfind("Anatomica Bulge", 0) != 0 || mo.idx.empty()) continue;
+                    if (!g_reachMask || nm.rfind("Anatomica Bulge", 0) != 0 || mo.idx.empty()) continue;   // (2.7.9l: Mask=0)
                     std::size_t w = 0;
                     for (std::size_t q = 0; q < mo.idx.size(); ++q) {
                         const std::uint32_t i = mo.idx[q];
