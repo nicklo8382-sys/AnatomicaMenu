@@ -1472,6 +1472,8 @@ namespace {
             // 2.7.9o: each finger's turn as put on (its base's place and the turn) - so where the animation had each finger is worked
             // out exactly, and the turn is set from that, not from the finger as drawn (it chased its own turn: the thumb jittered)
             RE::NiPoint3 fW[2][5], fRot[2][5];
+            // 2.7.9w: the last aim (lift or rest and his skin's facing there), kept a moment when a frame finds none
+            RE::NiPoint3 holdWant[2], holdN[2]; double holdT[2]{};
         };
         RE::NiMatrix3 AxisAngleM(const RE::NiPoint3& v) {   // 2.7.7u: (Rodrigues: a turn of |v| about v)
             RE::NiMatrix3 m;
@@ -1639,6 +1641,7 @@ namespace {
             std::set<std::pair<RE::FormID, int>> liftStale;   // 2.7.9i: hands read this frame without their lift (see below)
             std::map<std::pair<RE::FormID, int>, std::pair<float, RE::NiPoint3>> liftNeed;   // 2.7.7f: (most past the dent, which way)
             std::map<std::pair<RE::FormID, int>, std::pair<float, float>> liftSum;           // 2.7.8j: (sum of each point's need, sum of its square)
+            std::map<std::pair<RE::FormID, int>, std::pair<float, RE::NiPoint3>> restNeed;   // 2.7.9w: (the palm's nearest gap to his skin, its facing there)
             struct FingerNeed { float pen[5]{ -1e9f, -1e9f, -1e9f, -1e9f, -1e9f }; RE::NiPoint3 n[5]; bool seen[5]{}; };
             std::map<std::pair<RE::FormID, int>, FingerNeed> fingerNeed;   // 2.7.8b: each finger's deepest point as drawn now
             for (auto& [id, st] : g_act) {
@@ -2018,6 +2021,11 @@ namespace {
                             fnd.seen[fi2] = true;
                         }
                         if (need > 0.0f) { auto& os2 = g_ownerStat[reach[bi].who]; ++os2.touching; os2.need = std::max(os2.need, need); }
+                        // 2.7.9w: the palm held just above his skin (where the animation has it): how near its nearest point comes
+                        if (g_perf.handRest && reach[bi].finger < 0 && need > -std::clamp(g_perf.handRestMax, 0.5f, 8.0f) && need <= from) {
+                            auto& rn = restNeed[{reach[bi].who, reach[bi].side}];
+                            if (rn.second.SqrLength() == 0.0f || need > rn.first) rn = { need, nearN[bi] };
+                        }
                         if (need > from) {
                             auto& lx = liftNeed[{reach[bi].who, reach[bi].side}];
                             if (need - from > lx.first) lx.first = need - from;
@@ -2038,6 +2046,16 @@ namespace {
                     if (!L.hand[k.second]) if (auto* o = RE::TESForm::LookupByID<RE::Actor>(k.first)) { auto& bb = BallsOf(o, now); L.hand[k.second] = bb.arm[k.second] ? bb.arm[k.second] : bb.hand[k.second]; }   // (2.7.7o: his forearm, if found)
                     if (!L.wrist[k.second]) if (auto* o = RE::TESForm::LookupByID<RE::Actor>(k.first)) L.wrist[k.second] = BallsOf(o, now).hand[k.second];   // 2.7.7u
                     if (!L.upper[k.second]) if (auto* o = RE::TESForm::LookupByID<RE::Actor>(k.first)) L.upper[k.second] = BallsOf(o, now).upper[k.second];   // 2.7.8a
+                }
+                for (auto& [k, v] : restNeed) {   // 2.7.9w: (the resting hands' bones too)
+                    if (liftNeed.contains(k)) continue;
+                    auto& L = g_lift[k.first];
+                    if (auto* o = RE::TESForm::LookupByID<RE::Actor>(k.first); o && (!L.hand[k.second] || !L.wrist[k.second] || !L.upper[k.second])) {
+                        auto& bb = BallsOf(o, now);
+                        if (!L.hand[k.second]) L.hand[k.second] = bb.arm[k.second] ? bb.arm[k.second] : bb.hand[k.second];
+                        if (!L.wrist[k.second]) L.wrist[k.second] = bb.hand[k.second];
+                        if (!L.upper[k.second]) L.upper[k.second] = bb.upper[k.second];
+                    }
                 }
                 for (auto& [k, v] : fingerNeed) {   // 2.7.8b: each finger turned up out of his skin at its first joint, a step at a time
                     auto* o = RE::TESForm::LookupByID<RE::Actor>(k.first);
@@ -2099,14 +2117,26 @@ namespace {
                             }
                             if (dl > 1e-5f) want = f->second.second * (std::min(mag, lmax) / dl);
                         }
+                        // 2.7.9w: his skin's facing the palm is laid along - from the lift, or a hand resting (held just above his skin:
+                        // brought down onto it). And a frame that finds neither keeps the last aim 0.25 s: the need came and went frame
+                        // to frame (a groping hand at the edge of touching), the lift and the palm's turn eased in and out - the jitter
+                        RE::NiPoint3 skinN{};
+                        if (auto f = liftNeed.find({it->first, sd}); f != liftNeed.end() && lmax > 0.0f) skinN = f->second.second;
+                        else if (auto r = restNeed.find({it->first, sd}); r != restNeed.end() && r->second.second.SqrLength() > 1e-8f) {
+                            skinN = r->second.second;
+                            RE::NiPoint3 n = skinN; n.Unitize();
+                            const float gap = -r->second.first;   // (how far above his skin the palm's nearest point is)
+                            if (gap > 0.15f) want = n * -std::min(gap - 0.1f, std::clamp(g_perf.handRestMax, 0.5f, 8.0f));
+                        }
+                        if (skinN.SqrLength() > 1e-8f) { L.holdWant[sd] = want; L.holdN[sd] = skinN; L.holdT[sd] = now; }
+                        else if (now - L.holdT[sd] < 0.25 && L.holdN[sd].SqrLength() > 1e-8f) { want = L.holdWant[sd]; skinN = L.holdN[sd]; }
                         L.cur[sd] += (want - L.cur[sd]) * (want.SqrLength() >= L.cur[sd].SqrLength() ? kin : kout);
                         {   // 2.7.7u: the palm laid along his skin - the palm's facing (from the wrist and the first knuckles of the
                             // index and little fingers, as the animation had them: the turn already put on taken back off) turned to face
                             // straight into him, at most 35 degrees. The wrist was what stayed in him: the hand was lifted at the forearm
                             // and kept the animation's angle, the heel of the hand still down in his skin
                             RE::NiPoint3 wantR{};
-                            auto f = liftNeed.find({it->first, sd});
-                            if (f != liftNeed.end() && f->second.second.SqrLength() > 1e-8f)
+                            if (skinN.SqrLength() > 1e-8f)   // (2.7.9w: lift, rest or the held aim)
                                 if (auto* o = RE::TESForm::LookupByID<RE::Actor>(it->first)) {
                                     auto& bb = BallsOf(o, now);
                                     if (bb.hand[sd] && bb.idx[sd] && bb.pinky[sd]) {
@@ -2117,7 +2147,7 @@ namespace {
                                             pn = pn * (1.0f / pl);
                                             pn = AxisAngleM(L.rotApplied[sd] * -1.0f) * pn;   // (as the animation had it)
                                             if (L.uOn[sd]) pn = AxisAngleM(L.uR[sd] * -1.0f) * pn;   // 2.7.8g: (and the shoulder's turn - left on, the palm's turn chased it: the hand jittered)
-                                            RE::NiPoint3 n = f->second.second; n.Unitize();     // (his skin's outward facing there)
+                                            RE::NiPoint3 n = skinN; n.Unitize();     // (his skin's outward facing there)
                                             const RE::NiPoint3 in = n * -1.0f;
                                             if (pn.Dot(in) < 0.0f) pn = pn * -1.0f;              // (whichever side of the hand faces him)
                                             RE::NiPoint3 ax = pn.Cross(in);
@@ -3734,7 +3764,11 @@ namespace {
                             if (hi <= 0.0f) bw[head] = A * headK * std::clamp(filled / 0.6f, 0.0f, 1.0f);
                             else {
                                 // 2.5c hooked: the last position carries the hook - bring it in only over the end of the stroke
-                                const float fh = (shape == During::kHooked && h0 == NS - 2) ? fr * fr * fr : fr;
+                                float fh = (shape == During::kHooked && h0 == NS - 2) ? fr * fr * fr : fr;
+                                // 2.7.9w: handed over in the middle third only - two head positions at half strength each showed as two
+                                // small bumps all through a stroke ("A bump at the tip" has almost no shaft between them); it only looked
+                                // right paused, deep in, where one head is full
+                                fh = Smooth(std::clamp((fh - 0.35f) / 0.3f, 0.0f, 1.0f));
                                 bw[headAt(h0)] = A * headK * headF(h0) * (1.0f - fh);
                                 bw[headAt(h0 + 1)] = A * headK * headF(h0 + 1) * fh;
                             }
@@ -5528,7 +5562,7 @@ namespace Engine {
           << "\nbulgeRate=" << p.bulgeRate << "\nfitGirth=" << p.fitGirth << "\nlive=" << p.live << "\nliveScope=" << p.liveScope << "\nliveSmoothMax=" << p.liveSmoothMax
           << "\nliveReach=" << p.liveReach << "\nliveNormals=" << p.liveNormals << "\nliveSkipTiny=" << p.liveSkipTiny << "\nliveMaxRate=" << p.liveMaxRate
           << "\nliveJiggle=" << p.liveJiggle << "\nhandPress=" << p.handPress << "\nhandPressMax=" << p.handPressMax << "\nhandPressSoft=" << p.handPressSoft
-          << "\nhandLift=" << p.handLift << "\nhandLiftMax=" << p.handLiftMax << "\n";
+          << "\nhandLift=" << p.handLift << "\nhandLiftMax=" << p.handLiftMax << "\nhandRest=" << p.handRest << "\nhandRestMax=" << p.handRestMax << "\n";
     }
     void LoadPerfIni() {
         std::ifstream f(kPerfIni);
@@ -5554,6 +5588,7 @@ namespace Engine {
             else if (k == "handPress") p.handPress = b; else if (k == "handPressMax") p.handPressMax = std::clamp(v, 0.2f, 6.0f);
             else if (k == "handPressSoft") p.handPressSoft = std::clamp(v, 0.0f, 4.0f); else if (k == "handLift") p.handLift = b;
             else if (k == "handLiftMax") p.handLiftMax = std::clamp(v, 0.5f, 15.0f);
+            else if (k == "handRest") p.handRest = b; else if (k == "handRestMax") p.handRestMax = std::clamp(v, 0.5f, 8.0f);   // 2.7.9w
         }
     }
     bool PerfSection() { return false; }   // 2.7.9p: (the General page drew it - its own Performance page now)
@@ -5744,6 +5779,10 @@ namespace Engine {
             help("A hand the animation puts deeper than the dent can go is moved back out onto his skin (the whole hand, fingers and all), "
                  "so it rests on top instead of sinking in.");
             if (p.handLift) ch |= Tr::SliderFloat("Lifted at most", &p.handLiftMax, 0.5f, 15.0f, "%.1f units");   // (2.7.7r: 15 - animations put hands 10+ deep)
+            ch |= Tr::Checkbox("Rest hands on his skin", &p.handRest);   // 2.7.9w
+            help("A hand the animation holds just above his skin is brought down onto it, its palm turned to lie along it "
+                 "(the whole arm moves, not only the hand).");
+            if (p.handRest) ch |= Tr::SliderFloat("From at most this far above", &p.handRestMax, 0.5f, 8.0f, "%.1f units");
             ImGuiMCP::Unindent();
         }
         if (ch) SavePerfIni();
