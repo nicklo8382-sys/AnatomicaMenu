@@ -988,6 +988,23 @@ namespace {
                     if (fc != at.end()) nn[fc->second] += fn;
                     if (fd != at.end()) nn[fd->second] += fn;
                 }
+                // 2.7.9r: the vertices that sit on top of each other (the body's seams - its texture's edges) given one facing and one
+                // give - each side of a seam had its own from its own triangles, was pressed its own way and the seam opened (a thin line
+                // across his leg under a hand)
+                {
+                    std::unordered_map<std::uint64_t, std::vector<std::size_t>> same;
+                    for (std::size_t q = 0; q < b.dent.p.size(); ++q) {
+                        const auto& pq = b.dent.p[q];
+                        const auto key = [](float f) { return static_cast<std::uint64_t>(static_cast<std::int64_t>(std::lround(f * 500.0f)) & 0x1FFFFF); };
+                        same[(key(pq.x) << 42) | (key(pq.y) << 21) | key(pq.z)].push_back(q);
+                    }
+                    for (auto& [kq, qs] : same) {
+                        if (qs.size() < 2) continue;
+                        RE::NiPoint3 sn{}; float sk = 1e9f;
+                        for (auto q : qs) { sn += nn[q]; sk = std::min(sk, b.dent.k[q]); }
+                        for (auto q : qs) { nn[q] = sn; b.dent.k[q] = sk; }
+                    }
+                }
                 for (auto& v : nn) { const float l = v.Length(); v = l > 1e-8f ? v * (1.0f / l) : RE::NiPoint3{}; }
                 b.dent.n = std::move(nn);
             }
@@ -2030,7 +2047,7 @@ namespace {
                             const float left = v.pen[f] - std::max(0.0f, L.cur[k.second].Dot(nn));
                             if (al > 1e-5f && dl > 0.5f && left > 0.05f) {
                                 L.fAxis[k.second][f] = ax * (1.0f / al);
-                                want = std::min(std::atan(left / dl), f == 0 ? 0.5f : 0.75f);   // (the thumb at most 29 degrees, the others 43)
+                                want = std::min(1.15f * std::atan(left / dl), f == 0 ? 0.7f : 0.75f);   // (2.7.9r: a little past touching, and the thumb up to 40 degrees - it still dug in at 29)
                             }
                         }
                         ang += (want - ang) * (want > ang ? kin : kout);
