@@ -1502,6 +1502,13 @@ namespace {
             // 2.7.9g: waits for the lock instead of giving up - the hands' easing holds it a moment each frame on the main thread, and a
             // face update that came then (on another thread) put no lift on that frame: the hand and fingers flicked between lifted and
             // not, every few frames (the jitter). Nothing here takes the other locks, so waiting cannot deadlock
+            // 2.7.9t: never twice on one thread - putting the lift on updates his arm's nodes, and that can run the pose hook again on
+            // the same thread (inside SMP's physics tasks): the lock taken a second time threw "resource deadlock would occur" and the
+            // game crashed (2.7.9g made it wait for the lock; before, the second call gave up quietly)
+            static thread_local bool inLift = false;
+            if (inLift) return;
+            inLift = true;
+            struct Out { ~Out() { inLift = false; } } out;
             std::unique_lock l(g_liftx);
             auto it = g_lift.find(a->GetFormID());
             if (it == g_lift.end()) return;
@@ -3038,7 +3045,10 @@ namespace {
                 const std::string ck = std::string(name) + "|" + key;
                 auto mi = st.mirror.find(ck);
                 const float was = mi == st.mirror.end() ? std::numeric_limits<float>::quiet_NaN() : mi->second;
-                if (!(std::abs(v - was) <= 0.003f) || (v == 0.0f && was != 0.0f)) { g_morph->SetMorph(a, name, key, v); st.mirror[ck] = v; }   // (2.7.7l: 0.01 - closer, so a rebuild shows less of a jump)
+                // 2.7.9t: no longer - RaceMenu is given 0 for a shape Anatomica writes itself. A buffer remade by something else (an
+                // overlay, his body's pieces) did not have RaceMenu's value built in, but it was taken off as if it had: the live bulge
+                // cancelled itself out (a flat belly in a scene; the full bulge only when RaceMenu itself rebuilt him, with the menu up)
+                if (!(was == 0.0f)) { g_morph->SetMorph(a, name, key, 0.0f); st.mirror[ck] = 0.0f; }
             }
             float& cur = st.vals[name][key];
             if (std::abs(cur - v) > 1e-5f) { cur = v; st.dirty = true; }
