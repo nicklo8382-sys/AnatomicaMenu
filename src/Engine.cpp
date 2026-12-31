@@ -1230,7 +1230,13 @@ namespace {
             for (auto& [n, v] : a) m[n].first = v;
             for (auto& [n, v] : b) m[n].second = v;
             Tot out;
-            for (auto& [n, ab] : m) { const float v = ab.first + (ab.second - ab.first) * k; if (std::abs(v) > 1e-5f) out.emplace_back(n, v); }
+            // 2.7.9v: the bulge's sections not blended - it moves by handing over from one section to the next, and blended between two
+            // updates (every 80 ms, over 90) it was always half way: two half-strength bumps a few units apart, the full bulge only when
+            // the game was paused and the blend could finish. Each update's bulge is shown as it is (as RaceMenu shows it)
+            for (auto& [n, ab] : m) {
+                const float v = n.rfind("Anatomica Bulge", 0) == 0 ? ab.second : ab.first + (ab.second - ab.first) * k;
+                if (std::abs(v) > 1e-5f) out.emplace_back(n, v);
+            }
             return out;
         }
         long g_skipFrames = 0;   // 2.7.6c
@@ -1265,7 +1271,8 @@ namespace {
             for (auto it = st.spr.begin(); it != st.spr.end();) {
                 auto& [x, vel] = it->second;
                 const float t = tg.contains(it->first) ? tg[it->first] : 0.0f;
-                for (int i = 0; i < steps; ++i) { vel += (w * w * (t - x) - 2.0f * z * w * vel) * h; x += vel * h; }
+                if (it->first.rfind("Anatomica Bulge", 0) == 0) { x = t; vel = 0.0f; }   // 2.7.9v: (the bulge's sections as they are - see Lerp)
+                else for (int i = 0; i < steps; ++i) { vel += (w * w * (t - x) - 2.0f * z * w * vel) * h; x += vel * h; }
                 if (!std::isfinite(x) || !std::isfinite(vel)) { x = t; vel = 0.0f; }
                 const bool still = std::abs(t - x) < 1e-3f && std::abs(vel) < 1e-2f;
                 if (still) { x = t; vel = 0.0f; } else done = false;
@@ -2055,7 +2062,7 @@ namespace {
                             const float left = v.pen[f] - std::max(0.0f, L.cur[k.second].Dot(nn));
                             if (al > 1e-5f && dl > 0.5f && left > 0.05f) {
                                 L.fAxis[k.second][f] = ax * (1.0f / al);
-                                want = std::min(1.15f * std::atan(left / dl), f == 0 ? 0.7f : 0.75f);   // (2.7.9r: a little past touching, and the thumb up to 40 degrees - it still dug in at 29)
+                                want = std::min(std::atan(left / dl), f == 0 ? 0.6f : 0.75f);   // (2.7.9u: just to touching again - past it the fingers lifted off his skin)   // (2.7.9r: a little past touching, and the thumb up to 40 degrees - it still dug in at 29)
                             }
                         }
                         ang += (want - ang) * (want > ang ? kin : kout);
@@ -2211,7 +2218,9 @@ namespace {
                         for (auto& b : st.bufs) { QueueBuilt(b, st.shown); b.written = true; }
                         ++g_quickBack;
                     }
-                if (lk.owns_lock()) Dents(now);   // 2.7.7
+                // 2.7.9u: every other frame (the dents and the lifts are eased - 30+ times a second is plenty): it cost 3-15 ms a frame
+                static unsigned dentTick = 0;
+                if (lk.owns_lock() && (++dentTick & 1u)) Dents(now);   // 2.7.7
                 Detect::Tick(now);   // 2.7.7l
             }
             faults += Flush(ctx);
@@ -2550,7 +2559,10 @@ namespace {
                     // holds the live values too (2.7.7f), and a buffer remade by something else (an overlay, his body's pieces) did not
                     // have them built in - they were taken off anyway, and the live bulge cancelled itself out (a flat belly in a scene,
                     // the bulge showing only when the menu came up and RaceMenu rebuilt him)
-                    if (newBuf) {
+                    // 2.7.9u: off - the copies were shared between men (one key per mesh), so his body was written from another man's
+                    // (Hrolf's: another shape, other sliders) - warped, its seams split. Not needed since 2.7.9t: RaceMenu holds 0 for the
+                    // shapes Anatomica writes, so what it built in is read right
+                    if ((false) && newBuf) {
                         static std::unordered_map<std::string, std::vector<std::uint8_t>> clean;
                         const std::string ck = std::format("{}|{}|{}|{}", static_cast<const void*>(mOrig), b.n, b.stride, pi);
                         if (b.baked.empty()) {
