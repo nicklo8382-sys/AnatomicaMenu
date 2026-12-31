@@ -1182,6 +1182,7 @@ namespace {
         // 2.7.6l: what was sent, for the log - every vertex changed, those kept as they were (moved too little), and the bytes
         // of the small sends against the whole-region ones (after a rebuild, and every 120 sends)
         long long g_vChanged = 0, g_vKept = 0;
+        long g_cleanUsed = 0, g_cleanNone = 0;   // 2.7.9s: (for the log - new buffers written from the clean copy / with no clean copy yet)
         double    g_deltaB = 0.0, g_fullB = 0.0;
         long      g_fullN = 0;
         // exact = false (a frame in the middle of a blend): a vertex that moved less than 0.005 units since what the card holds
@@ -2516,6 +2517,7 @@ namespace {
                     Buf b;
                     for (auto& old : st.bufs)   // the same buffer as before: its base and what was written are kept
                         if (old.tri == t && old.vb == t->vertexBuffer) { b = std::move(old); b.geo = RE::NiPointer<RE::BSGeometry>(geo); break; }   // (2.7.6b: and the shape that holds it now)
+                    const bool newBuf = !b.tri;   // 2.7.9s
                     if (!b.tri) {
                         b.geo = RE::NiPointer<RE::BSGeometry>(geo); b.tri = t; b.vb = t->vertexBuffer;
                         AddRef(b.vb);
@@ -2535,6 +2537,24 @@ namespace {
                                 const float bv = g_morph->GetBodyMorphs(actor, nm.c_str());
                                 if (std::abs(bv) > 1e-5f && std::isfinite(bv)) b.baked.emplace_back(nm, bv);
                             }
+                    }
+                    // 2.7.9s: a clean copy of each part (none of Anatomica's shapes built in), kept from a buffer made while RaceMenu held
+                    // none of them - a later buffer is written from that copy, not from its own base less what RaceMenu holds: RaceMenu
+                    // holds the live values too (2.7.7f), and a buffer remade by something else (an overlay, his body's pieces) did not
+                    // have them built in - they were taken off anyway, and the live bulge cancelled itself out (a flat belly in a scene,
+                    // the bulge showing only when the menu came up and RaceMenu rebuilt him)
+                    if (newBuf) {
+                        static std::unordered_map<std::string, std::vector<std::uint8_t>> clean;
+                        const std::string ck = std::format("{}|{}|{}|{}", static_cast<const void*>(mOrig), b.n, b.stride, pi);
+                        if (b.baked.empty()) {
+                            if (clean.size() > 64) clean.clear();
+                            clean[ck] = b.base;
+                        } else if (auto c = clean.find(ck); c != clean.end() && c->second.size() == b.base.size()) {
+                            b.base = c->second;
+                            b.baked.clear();
+                            ++g_cleanUsed;
+                        } else
+                            ++g_cleanNone;
                     }
                     b.m = m; b.mo = mOrig;
                     {   // 2.7.7k: a rebuilt body (new buffers, same mesh) takes what was worked out for the last one - worked out again
@@ -3135,6 +3155,8 @@ namespace {
                     logger::info("Anatomica live shapes (last 60 s): {} updates asked, {} buffer writes in the drawing pass ({:.1f} ms all told, {:.1f} MB, {} blended frames), "
                                  "{} looks for the body (rebuilt / changed), {} shapes left to RaceMenu | men showing shapes: {} blended every frame, {} at the update rate, {} far away",
                                  g_writes, g_drawn, g_drawUs / 1000.0, g_bytes / 1048576.0, g_smoothFrames, g_rescans, g_fallback, t0, t1, t2);
+                    if (g_cleanUsed || g_cleanNone)   // 2.7.9s
+                        logger::info("Anatomica live shapes: {} new body buffer(s) made with RaceMenu holding Anatomica's shapes - written from the clean copy; {} with no clean copy yet (its shapes taken off by RaceMenu's values)", std::exchange(g_cleanUsed, 0L), std::exchange(g_cleanNone, 0L));
                     if (g_rescans)
                         logger::info("Anatomica live shapes: the body looked for again because - his 3D replaced {}, a skin part replaced {}, its vertex buffer replaced {}, the 3 s check {} ({} put straight back in the same frame)",
                                      g_whyRoot, g_whyPart, g_whyVb, g_whyAge, g_quickBack);
