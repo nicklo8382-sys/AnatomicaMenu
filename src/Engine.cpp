@@ -2275,6 +2275,9 @@ namespace {
         // 2.7.9m: the live bulge as drawn - widened (2.7.8k) its sections' edges made a crease across his belly (on all fours, standing);
         // as drawn it matches RaceMenu's. Soften=1 in BulgeReach.ini widens it again; Mask=0 leaves off the fade below Low
         bool g_reachSoften = false, g_reachMask = true;
+        // 2.7.9y: where the bulge's head starts, in sections up from his groin - shallow strokes (3-4 units in, most of the after-dark
+        // scene) put it on the lowest position, down in the fold of his groin, where it barely showed
+        float g_headFrom = 1.5f;
         void LoadReach() {
             if (g_reachRead) return;
             g_reachRead = true;
@@ -2285,12 +2288,13 @@ namespace {
                 if (line.rfind("Sides=", 0) == 0) g_reachSides = line.size() > 6 && line[6] == '1';
                 if (line.rfind("Soften=", 0) == 0) g_reachSoften = !(line.size() > 7 && line[7] == '0');
                 if (line.rfind("Mask=", 0) == 0) g_reachMask = !(line.size() > 5 && line[5] == '0');
+                if (line.rfind("HeadFrom=", 0) == 0) g_headFrom = std::clamp(std::strtof(line.c_str() + 9, nullptr), 0.0f, 3.0f);   // 2.7.9y
             }
         }
         void SaveReach() {
             std::error_code ec; std::filesystem::create_directories("Data\\SKSE\\Plugins\\AnatomicaMenu", ec);
             std::ofstream f("Data\\SKSE\\Plugins\\AnatomicaMenu\\BulgeReach.ini");
-            f << "; Anatomica live shapes - how low on his belly the bulge reaches (the menu writes this)\nLow=" << g_reachLow << "\nSides=" << (g_reachSides ? 1 : 0) << "\nSoften=" << (g_reachSoften ? 1 : 0) << "\nMask=" << (g_reachMask ? 1 : 0) << "\n";
+            f << "; Anatomica live shapes - how low on his belly the bulge reaches (the menu writes this)\nLow=" << g_reachLow << "\nSides=" << (g_reachSides ? 1 : 0) << "\nSoften=" << (g_reachSoften ? 1 : 0) << "\nMask=" << (g_reachMask ? 1 : 0) << "\nHeadFrom=" << g_headFrom << "\n";
         }
         const ShapeMorphs* Smoothed(const ShapeMorphs* m, RE::NiSkinPartition* sp, RE::NiSkinInstance* si) {
             static std::mutex mx;
@@ -3755,7 +3759,13 @@ namespace {
                     const bool hold = dw.build[shape] && dw.holdFull && s.grow >= 1.0f && !test;
                     if (hold) s.fillHold = std::max(s.fillHold, filled); else s.fillHold = 0.0f;
                     if (A > 0.0f && filled > 0.0f) {
-                        const float hi = filled - 0.6f;   // head k sits 0.6 of a section back from the end of section k + 1
+                        // 2.7.9y: the head's path starts "Bulge head starts" sections up (above the fold of his groin) and still ends at
+                        // the top; it fades in over the first 0.6 of a section in, so it doesn't pop up there
+                        Live::LoadReach();
+                        const float hFrom = std::clamp(Live::g_headFrom, 0.0f, 3.0f);
+                        const float fHead = hFrom + filled * (NSf - hFrom) / NSf;
+                        const float hIn = hFrom > 0.0f ? std::clamp(filled / 0.6f, 0.0f, 1.0f) : 1.0f;
+                        const float hi = fHead - 0.6f;   // head k sits 0.6 of a section back from the end of section k + 1
                         int h0 = 0; float fr = 0.0f;
                         if (hi > 0.0f) { h0 = std::min(NS - 2, static_cast<int>(hi)); fr = std::clamp(hi - static_cast<float>(h0), 0.0f, 1.0f); }
                         if (seg >= 0) {
@@ -3778,8 +3788,8 @@ namespace {
                                 // small bumps all through a stroke ("A bump at the tip" has almost no shaft between them); it only looked
                                 // right paused, deep in, where one head is full
                                 fh = Smooth(std::clamp((fh - 0.35f) / 0.3f, 0.0f, 1.0f));
-                                bw[headAt(h0)] = A * headK * headF(h0) * (1.0f - fh);
-                                bw[headAt(h0 + 1)] = A * headK * headF(h0 + 1) * fh;
+                                bw[headAt(h0)] = A * headK * headF(h0) * (1.0f - fh) * hIn;
+                                bw[headAt(h0 + 1)] = A * headK * headF(h0 + 1) * fh * hIn;
                             }
                         }
                         // knots: from the shape, or ticked for his schlong (2.5d); each its own strength
@@ -5770,6 +5780,10 @@ namespace Engine {
                  "about 80. 68 = down to just above his groin (the full bulge); 82 = only above his navel. Takes effect the next time "
                  "the game starts.");
             if (Tr::Checkbox("Bulge reach: keep off the sides of his belly", &Live::g_reachSides)) Live::SaveReach();
+            if (Tr::SliderFloat("Bulge head starts", &Live::g_headFrom, 0.0f, 3.0f, "%.1f sections up")) Live::SaveReach();   // 2.7.9y
+            help("Where the bump at the front of the bulge starts on his belly. 0 = right at his groin, where a shallow stroke's bump "
+                 "hides in the fold of his legs; 1.5 = a little above it, so shallow strokes still show a bump. It still reaches the "
+                 "top on his deepest strokes. Takes effect at once.");
             help("Fades the bulge out toward his hips, so it stays in the middle of his belly. Takes effect the next time the game starts.");
         }
         if (ch) SavePerfIni();
