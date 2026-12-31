@@ -540,6 +540,7 @@ namespace {
         float tw = 0.0f, twWant = 0.0f; double twNext = 0.0;   // 2.5 twitching
         float bellyG = 0.0f, rndB = 0.0f, hipF = 0.0f;
         float hipFixL = 0.0f, hipFixR = 0.0f;    // 2.7.8p: the hip-fold correction, each leg (eased)
+        double bulgeDbgAt = 0.0; int bulgeDbgOn = 0, bulgeDbgAll = 0;   // 2.7.9x: (the bulge log line - ticks shown / all)
         double hipLog = 0.0;                     // 2.6: last hip-bend log line        // 2.5f stomach: how far risen (0-1), this stroke's variation
         bool deep = false;                       // 2.5k: this scene goes super deep (rolled when a scene's bulge starts)
         float deepRolledAt = -2.0f;              // 2.5t: the setting it was rolled with (-1 = off): rolled again when it changes
@@ -1495,6 +1496,7 @@ namespace {
         // main thread; the calls skipped elsewhere are counted for the log.
         std::thread::id g_mainTid{};
         std::atomic<long> g_lateMain{ 0 }, g_lateOther{ 0 };
+        long g_restSeen = 0, g_restPulled = 0, g_restFarN = 0, g_restOffSkin = 0; float g_restMost = 0.0f, g_restFarNear = 1e9f;   // 2.7.9x: (for the log - resting hands)
         long g_liftStaleN = 0;   // 2.7.9i: (for the log - frames a hand was read without its lift and held)
         long g_schlongBones = 0; float g_schlongNear = 1e9f;   // 2.7.8e: (the log: his schlong's bones found, the nearest hand point to its root)
         // 2.7.8l: a turned bone's world (and its children's) worked out here instead of node->Update(): Update runs the game's and
@@ -2006,9 +2008,10 @@ namespace {
                             // skin found was his belly's, far below) read that skin's facing and was lifted and turned every which way
                             const float along = reach[bi].r - nearPen[bi];
                             const float lat2 = nearD[bi] - along * along;
-                            if (lat2 > (reach[bi].r + 2.5f) * (reach[bi].r + 2.5f)) continue;
+                            if (lat2 > (reach[bi].r + 2.5f) * (reach[bi].r + 2.5f)) { if (reach[bi].finger < 0) ++g_restOffSkin; continue; }
                         }
                         float need = nearPen[bi];
+                        if (reach[bi].finger < 0 && need <= -std::clamp(g_perf.handRestMax, 0.5f, 8.0f)) { ++g_restFarN; g_restFarNear = std::min(g_restFarNear, -need); }   // 2.7.9x
                         // 2.7.7w: or what the drawn hand says - how far in it is drawn now, plus the lift already on it (along his skin's
                         // facing there): the deeper of the two
                         // (2.7.8b: the drawn hand's depth no longer added - with the animation's place worked out exactly it only fed the
@@ -2126,7 +2129,8 @@ namespace {
                             skinN = r->second.second;
                             RE::NiPoint3 n = skinN; n.Unitize();
                             const float gap = -r->second.first;   // (how far above his skin the palm's nearest point is)
-                            if (gap > 0.15f) want = n * -std::min(gap - 0.1f, std::clamp(g_perf.handRestMax, 0.5f, 8.0f));
+                            ++g_restSeen; g_restMost = std::max(g_restMost, gap);   // 2.7.9x
+                            if (gap > 0.15f) { want = n * -std::min(gap - 0.1f, std::clamp(g_perf.handRestMax, 0.5f, 8.0f)); ++g_restPulled; }
                         }
                         if (skinN.SqrLength() > 1e-8f) { L.holdWant[sd] = want; L.holdN[sd] = skinN; L.holdT[sd] = now; }
                         else if (now - L.holdT[sd] < 0.25 && L.holdN[sd].SqrLength() > 1e-8f) { want = L.holdWant[sd]; skinN = L.holdN[sd]; }
@@ -3243,6 +3247,11 @@ namespace {
                     }
                     if (g_liftFrames)   // 2.7.7f
                         logger::info("Anatomica live shapes: hands lifted onto his skin on {} frames, by {:.2f} at most ({} hand points at his schlong left as they are; his schlong's bones found {}, nearest hand point to its root {:.1f}; late lift on the main thread {} times, on other threads {}; read without it and held {} times - 2.7.9i)", g_liftFrames, g_liftMost, g_atSchlong, g_schlongBones, g_schlongNear, g_lateMain.exchange(0), g_lateOther.exchange(0), std::exchange(g_liftStaleN, 0L));
+                    if (g_restSeen || g_restFarN || g_restOffSkin) {   // 2.7.9x
+                        logger::info("Anatomica live shapes: resting hands - a palm just above his skin on {} hand-frames (brought down on {}, from {:.2f} at most); a palm point further above than the setting {} times (nearest {:.2f}); a palm point off to the side of his skin {} times",
+                                     g_restSeen, g_restPulled, g_restMost, g_restFarN, g_restFarNear > 1e8f ? 0.0f : g_restFarNear, g_restOffSkin);
+                        g_restSeen = g_restPulled = g_restFarN = g_restOffSkin = 0; g_restMost = 0.0f; g_restFarNear = 1e9f;
+                    }
                     if (g_vChanged || g_vKept || g_fullN)
                         logger::info("Anatomica live shapes: sent - {:.1f} MB in small sends ({} vertices changed, {} more moved too little and were kept as they were), {:.1f} MB in {} whole-region sends (after a rebuild, or every 120)",
                                      g_deltaB / 1048576.0, g_vChanged, g_vKept, g_fullB / 1048576.0, g_fullN);
@@ -3849,6 +3858,24 @@ namespace {
             }
             bw[kBelly] = std::max(bw[kBelly], OStrandsLink::Belly(act->GetFormID()));   // 2.6e: full of what OStrands put in him
             for (int i = 0; i < kNB; ++i) ease(s.bulge[i], bw[i], 0.08f, bulging ? 0.25f : linger);
+            {   // 2.7.9x: what the bulge is, every 3 s while it shows (and paused): the biggest sections as wanted and as sent
+                ++s.bulgeDbgAll; if (bulging) ++s.bulgeDbgOn;
+                if ((bulging || now - s.bulgeLast < 3.0) && now - s.bulgeDbgAt > 3.0) {
+                    s.bulgeDbgAt = now;
+                    auto* ui = RE::UI::GetSingleton();
+                    const bool paused = ui && ui->GameIsPaused();
+                    int ix[kNB]; for (int i = 0; i < kNB; ++i) ix[i] = i;
+                    std::sort(ix, ix + kNB, [&](int a2, int b2) { return s.bulge[a2] > s.bulge[b2]; });
+                    std::string top;
+                    for (int k = 0; k < 4 && s.bulge[ix[k]] > 0.005f; ++k)
+                        top += std::format("{}{} {:.2f} (wanted {:.2f}, sent {:.2f})", k ? ", " : "", BulgeNames()[ix[k]], s.bulge[ix[k]], bw[ix[k]], s.bulgeSent[ix[k]]);
+                    const char* an = act->GetDisplayFullName();
+                    logger::info("Anatomica bulge now: {}{} - shown on {} of {} ticks, tip {:.1f} deep (reach {:.1f}), hip fade {:.0f}%, live shapes {} | {}",
+                                 an ? an : "?", paused ? " (game paused)" : "", s.bulgeDbgOn, s.bulgeDbgAll, tip.ok ? tip.depth : -1.0f, s.bulgeReach,
+                                 s.hipF * 100.0f, Live::HasBulge(act) ? "yes" : "no", top.empty() ? std::string("nothing") : top);
+                    s.bulgeDbgOn = s.bulgeDbgAll = 0;
+                }
+            }
             // (the first time each session it is always sent: a save made mid-scene keeps the morphs it had)
             {   // 2.7.8p: the hip-fold correction, each leg by its own bend (live shapes only - nothing is asked of RaceMenu)
                 // (2.7.8t: Anatomica's own computed push is off - the fold is HIMBO's own (plain HIMBO has it too), and it got deeper)
