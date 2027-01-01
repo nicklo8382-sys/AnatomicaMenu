@@ -2011,7 +2011,7 @@ namespace {
                             if (lat2 > (reach[bi].r + 2.5f) * (reach[bi].r + 2.5f)) { if (reach[bi].finger < 0) ++g_restOffSkin; continue; }
                         }
                         float need = nearPen[bi];
-                        if (reach[bi].finger < 0 && need <= -std::clamp(g_perf.handRestMax, 0.5f, 8.0f)) { ++g_restFarN; g_restFarNear = std::min(g_restFarNear, -need); }   // 2.7.9x
+                        if (reach[bi].finger < 0 && need <= -std::clamp(g_perf.handRestMax, 0.5f, 12.0f)) { ++g_restFarN; g_restFarNear = std::min(g_restFarNear, -need); }   // 2.7.9x
                         // 2.7.7w: or what the drawn hand says - how far in it is drawn now, plus the lift already on it (along his skin's
                         // facing there): the deeper of the two
                         // (2.7.8b: the drawn hand's depth no longer added - with the animation's place worked out exactly it only fed the
@@ -2025,7 +2025,7 @@ namespace {
                         }
                         if (need > 0.0f) { auto& os2 = g_ownerStat[reach[bi].who]; ++os2.touching; os2.need = std::max(os2.need, need); }
                         // 2.7.9w: the palm held just above his skin (where the animation has it): how near its nearest point comes
-                        if (g_perf.handRest && reach[bi].finger < 0 && need > -std::clamp(g_perf.handRestMax, 0.5f, 8.0f) && need <= from) {
+                        if (g_perf.handRest && reach[bi].finger < 0 && need > -std::clamp(g_perf.handRestMax, 0.5f, 12.0f) && need <= from) {
                             auto& rn = restNeed[{reach[bi].who, reach[bi].side}];
                             if (rn.second.SqrLength() == 0.0f || need > rn.first) rn = { need, nearN[bi] };
                         }
@@ -2130,7 +2130,7 @@ namespace {
                             RE::NiPoint3 n = skinN; n.Unitize();
                             const float gap = -r->second.first;   // (how far above his skin the palm's nearest point is)
                             ++g_restSeen; g_restMost = std::max(g_restMost, gap);   // 2.7.9x
-                            if (gap > 0.15f) { want = n * -std::min(gap - 0.1f, std::clamp(g_perf.handRestMax, 0.5f, 8.0f)); ++g_restPulled; }
+                            if (gap > 0.15f) { want = n * -std::min(gap - 0.1f, std::clamp(g_perf.handRestMax, 0.5f, 12.0f)); ++g_restPulled; }
                         }
                         if (skinN.SqrLength() > 1e-8f) { L.holdWant[sd] = want; L.holdN[sd] = skinN; L.holdT[sd] = now; }
                         else if (now - L.holdT[sd] < 0.25 && L.holdN[sd].SqrLength() > 1e-8f) { want = L.holdWant[sd]; skinN = L.holdN[sd]; }
@@ -2157,7 +2157,7 @@ namespace {
                                             RE::NiPoint3 ax = pn.Cross(in);
                                             const float sa = ax.Length(), ca = std::clamp(pn.Dot(in), -1.0f, 1.0f);
                                             if (sa > 1e-4f) {
-                                                const float ang = std::min(std::atan2(sa, ca), 35.0f * 0.0174533f);
+                                                const float ang = std::min(std::atan2(sa, ca), std::clamp(g_perf.handTurnMax, 0.0f, 80.0f) * 0.0174533f);   // (2.7.9z: its own setting - was 35)
                                                 wantR = ax * (ang / sa);
                                             }
                                         }
@@ -5599,7 +5599,7 @@ namespace Engine {
           << "\nbulgeRate=" << p.bulgeRate << "\nfitGirth=" << p.fitGirth << "\nlive=" << p.live << "\nliveScope=" << p.liveScope << "\nliveSmoothMax=" << p.liveSmoothMax
           << "\nliveReach=" << p.liveReach << "\nliveNormals=" << p.liveNormals << "\nliveSkipTiny=" << p.liveSkipTiny << "\nliveMaxRate=" << p.liveMaxRate
           << "\nliveJiggle=" << p.liveJiggle << "\nhandPress=" << p.handPress << "\nhandPressMax=" << p.handPressMax << "\nhandPressSoft=" << p.handPressSoft
-          << "\nhandLift=" << p.handLift << "\nhandLiftMax=" << p.handLiftMax << "\nhandRest=" << p.handRest << "\nhandRestMax=" << p.handRestMax << "\n";
+          << "\nhandLift=" << p.handLift << "\nhandLiftMax=" << p.handLiftMax << "\nhandRest=" << p.handRest << "\nhandRestMax=" << p.handRestMax << "\nhandTurnMax=" << p.handTurnMax << "\n";
     }
     void LoadPerfIni() {
         std::ifstream f(kPerfIni);
@@ -5625,7 +5625,8 @@ namespace Engine {
             else if (k == "handPress") p.handPress = b; else if (k == "handPressMax") p.handPressMax = std::clamp(v, 0.2f, 6.0f);
             else if (k == "handPressSoft") p.handPressSoft = std::clamp(v, 0.0f, 4.0f); else if (k == "handLift") p.handLift = b;
             else if (k == "handLiftMax") p.handLiftMax = std::clamp(v, 0.5f, 15.0f);
-            else if (k == "handRest") p.handRest = b; else if (k == "handRestMax") p.handRestMax = std::clamp(v, 0.5f, 8.0f);   // 2.7.9w
+            else if (k == "handRest") p.handRest = b; else if (k == "handRestMax") p.handRestMax = std::clamp(v, 0.5f, 12.0f);   // 2.7.9w
+            else if (k == "handTurnMax") p.handTurnMax = std::clamp(v, 0.0f, 80.0f);   // 2.7.9z
         }
     }
     bool PerfSection() { return false; }   // 2.7.9p: (the General page drew it - its own Performance page now)
@@ -5823,7 +5824,10 @@ namespace Engine {
             ch |= Tr::Checkbox("Rest hands on his skin", &p.handRest);   // 2.7.9w
             help("A hand the animation holds just above his skin is brought down onto it, its palm turned to lie along it "
                  "(the whole arm moves, not only the hand).");
-            if (p.handRest) ch |= Tr::SliderFloat("From at most this far above", &p.handRestMax, 0.5f, 8.0f, "%.1f units");
+            if (p.handRest) ch |= Tr::SliderFloat("From at most this far above", &p.handRestMax, 0.5f, 12.0f, "%.1f units");
+            ch |= Tr::SliderFloat("Turn the hand to lie on his skin, at most", &p.handTurnMax, 0.0f, 80.0f, "%.0f degrees");   // 2.7.9z
+            help("How far a hand on him (or resting just above him) is turned at the wrist so its palm lies along his skin. 0 = never turned; "
+                 "higher lets a hand the animation holds at a steep angle turn flat onto him.");
             ImGuiMCP::Unindent();
         }
         if (ch) SavePerfIni();

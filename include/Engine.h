@@ -66,7 +66,8 @@ namespace Engine {
         bool handLift = true;       // 2.7.7f: a hand the animation sinks deeper than that is lifted back onto his skin
         float handLiftMax = 4.0f;   // ... by at most this far (units)
         bool handRest = true;       // 2.7.9w: a hand the animation holds just above his skin is brought down onto it, its palm laid along it
-        float handRestMax = 3.0f;   // ... from at most this far above (units)
+        float handRestMax = 6.0f;   // ... from at most this far above (units) (2.7.9z: 6 - the thigh pose held it 2.5-4 above)
+        float handTurnMax = 35.0f;  // 2.7.9z: the hand turned at the wrist to lie along his skin, at most this many degrees
     };
     PerfSettings& Perf();
     bool PerfSection();                           // its menu section (true = changed)
