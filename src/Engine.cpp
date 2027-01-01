@@ -1488,6 +1488,7 @@ namespace {
             // the animation bent it, the hand keeping the animation's angle. ikS / ikE the shoulder and the new elbow, ikR1 / ikR2 the
             // upper arm's and forearm's turns, ikDW the wrist's move - so where the animation had each point is worked out exactly
             bool ikOn[2]{}; RE::NiPoint3 ikS[2], ikE[2], ikDW[2]; RE::NiMatrix3 ikR1[2], ikR2[2], wAnim[2];
+            int palmSide[2]{};   // 2.8.2: which side of the hand the palm was last taken to be (+1 / -1; 0 = not yet)
             RE::NiMatrix3 wroteFa[2], baseFa[2]; bool haveFa[2]{};
             RE::NiPointer<RE::NiAVObject> tw[2][2]; RE::NiMatrix3 wroteTw[2][2], baseTw[2][2]; bool haveTw[2][2]{}, twLooked[2]{};
         };
@@ -1719,6 +1720,7 @@ namespace {
             std::set<std::pair<RE::FormID, int>> liftStale;   // 2.7.9i: hands read this frame without their lift (see below)
             std::map<std::pair<RE::FormID, int>, std::pair<float, RE::NiPoint3>> liftNeed;   // 2.7.7f: (most past the dent, which way)
             std::map<std::pair<RE::FormID, int>, std::pair<float, float>> liftSum;           // 2.7.8j: (sum of each point's need, sum of its square)
+            std::map<std::pair<RE::FormID, int>, std::vector<std::pair<float, RE::NiPoint3>>> liftPts;   // 2.8.2: (each point's need and his skin's facing there)
             std::set<std::pair<RE::FormID, int>> touching;   // 2.7.9z8: (hands with any point - a finger too - in his skin: never pulled down)
             std::map<std::pair<RE::FormID, int>, std::pair<float, RE::NiPoint3>> restNeed;   // 2.7.9w: (the palm's nearest gap to his skin, its facing there)
             struct FingerNeed { float pen[5]{ -1e9f, -1e9f, -1e9f, -1e9f, -1e9f }; RE::NiPoint3 n[5]; bool seen[5]{}; };
@@ -2133,6 +2135,7 @@ namespace {
                             lx.second += nearN[bi] * (need - from);
                             auto& ls = liftSum[{reach[bi].who, reach[bi].side}];
                             ls.first += need - from; ls.second += (need - from) * (need - from);
+                            liftPts[{reach[bi].who, reach[bi].side}].push_back({need - from, nearN[bi]});   // 2.8.2
                         }
                     }
                 }
@@ -2221,10 +2224,22 @@ namespace {
                             // swung from side to side with his leg and the hand went back and forth, always at the full lift, the palm off
                             // his skin). The fingers' own turns take what is left.
                             float mag = f->second.first;
-                            if (auto sm = liftSum.find(f->first); sm != liftSum.end() && sm->second.first > 1e-5f) {
-                                const float avg = sm->second.second / sm->second.first;
+                            // 2.8.2: as far along the lift's way as brings EVERY palm / knuckle point facing that way out of him (a point whose skin
+                            // faces 60 degrees off needs twice its depth) - it was half the deepest and half the average, cut further where his skin
+                            // faced many ways: the hands of "hold", round his side, stayed half in him (sunk 8.6, lifted 3.8 with a limit of 5.1).
+                            // Points facing more than ~70 degrees off are left to the hand's turn. Cut only where his skin truly faces every way
+                            if (auto sm = liftSum.find(f->first); sm != liftSum.end() && sm->second.first > 1e-5f && dl > 1e-5f) {
+                                const RE::NiPoint3 u = f->second.second * (1.0f / dl);
+                                float t = 0.0f;
+                                if (auto lp = liftPts.find(f->first); lp != liftPts.end())
+                                    for (auto& [nd, nn] : lp->second) {
+                                        const float nl = nn.Length();
+                                        if (nl < 1e-5f) continue;
+                                        const float c = nn.Dot(u) / nl;
+                                        if (c > 0.35f) t = std::max(t, nd / c);
+                                    }
                                 const float agree = std::clamp(dl / sm->second.first, 0.0f, 1.0f);   // 1: all one way
-                                mag = (0.5f * mag + 0.5f * avg) * Smooth(std::clamp((agree - 0.3f) / 0.5f, 0.0f, 1.0f));
+                                mag = std::max(t, f->second.first * 0.5f) * Smooth(std::clamp((agree - 0.1f) / 0.3f, 0.0f, 1.0f));
                             }
                             if (dl > 1e-5f) want = f->second.second * (std::min(mag, lmax) / dl);
                         }
@@ -2272,8 +2287,15 @@ namespace {
                                                 const RE::NiPoint3 along = bb.idx[sd]->world.translate - wr;
                                                 const float alen2 = along.SqrLength();
                                                 if (alen2 > 1e-6f) curl = curl - along * (curl.Dot(along) / alen2);
-                                                if (curl.SqrLength() > 0.01f) { curl = AxisAngleM(L.rotApplied[sd] * -1.0f) * curl; if (pn.Dot(curl) < 0.0f) pn = pn * -1.0f; }
-                                                else if (pn.Dot(in) < 0.0f) pn = pn * -1.0f;   // (fingers straight: as before)
+                                                // 2.8.2: kept to the side it had unless the other is clearly so - near straight fingers, or a hand over
+                                                // his curved shoulder, read one way then the other and the hand flipped back and forth (the hug's top hand)
+                                                float d = 0.0f;
+                                                if (curl.SqrLength() > 0.01f) { curl = AxisAngleM(L.rotApplied[sd] * -1.0f) * curl; curl.Unitize(); d = pn.Dot(curl); }
+                                                else d = pn.Dot(in) * 0.5f;   // (fingers straight: as before, held more loosely)
+                                                int& side = L.palmSide[sd];
+                                                if (side == 0) side = d < 0.0f ? -1 : 1;
+                                                else if (d * static_cast<float>(side) < -0.3f) side = -side;
+                                                if (side < 0) pn = pn * -1.0f;
                                             }
                                             RE::NiPoint3 ax = pn.Cross(in);
                                             const float sa = ax.Length(), ca = std::clamp(pn.Dot(in), -1.0f, 1.0f);
@@ -2284,7 +2306,10 @@ namespace {
                                         }
                                     }
                                 }
-                            L.rot[sd] += (wantR - L.rot[sd]) * (wantR.SqrLength() >= L.rot[sd].SqrLength() ? kin : kout);
+                            {   // 2.8.2: the turn eased slower than the lift (0.2 s on, 0.4 s off) - it chased every change in his skin's facing
+                                const float kri = 1.0f - std::exp(-dt / 0.2f), kro = 1.0f - std::exp(-dt / 0.4f);
+                                L.rot[sd] += (wantR - L.rot[sd]) * (wantR.SqrLength() >= L.rot[sd].SqrLength() ? kri : kro);
+                            }
                             if (wantR.SqrLength() == 0.0f && L.rot[sd].SqrLength() < 1e-6f) L.rot[sd] = RE::NiPoint3{};
                             if (L.rot[sd].SqrLength() > 0.0f || L.rotApplied[sd].SqrLength() > 0.0f) live = true;
                         }
