@@ -1478,6 +1478,11 @@ namespace {
             // 2.7.9z2: his forearm's twist bones carry part of the wrist's turn (about his forearm's length) - turned at the wrist alone
             // the skin there twisted sharply: the "broken hand" look
             double fSeenT[2][5]{};   // 2.7.9z6: when each finger last read as in his skin
+            // 2.8.0: the arm solved at shoulder and elbow (two bones) so the wrist reaches its lifted place, the elbow swinging the way
+            // the animation bent it, the hand keeping the animation's angle. ikS / ikE the shoulder and the new elbow, ikR1 / ikR2 the
+            // upper arm's and forearm's turns, ikDW the wrist's move - so where the animation had each point is worked out exactly
+            bool ikOn[2]{}; RE::NiPoint3 ikS[2], ikE[2], ikDW[2]; RE::NiMatrix3 ikR1[2], ikR2[2], wAnim[2];
+            RE::NiMatrix3 wroteFa[2], baseFa[2]; bool haveFa[2]{};
             RE::NiPointer<RE::NiAVObject> tw[2][2]; RE::NiMatrix3 wroteTw[2][2], baseTw[2][2]; bool haveTw[2][2]{}, twLooked[2]{};
         };
         RE::NiMatrix3 AxisAngleM(const RE::NiPoint3& v) {   // 2.7.7u: (Rodrigues: a turn of |v| about v)
@@ -1533,22 +1538,53 @@ namespace {
                 L.uOn[sd] = false;   // 2.7.8b
                 auto* h = L.hand[sd].get();
                 if (!h || !h->parent || L.cur[sd].SqrLength() < 1e-6f) continue;
-                if (auto* u = L.upper[sd].get(); u && u->parent && L.wrist[sd]) {   // 2.7.8a: the arm turned at the shoulder
-                    const RE::NiPoint3 v = L.wrist[sd]->world.translate - u->world.translate;
-                    const float vl = v.Length();
-                    RE::NiPoint3 ax = v.Cross(L.cur[sd]);
-                    const float al = ax.Length();
-                    if (vl > 2.0f && al > 1e-6f) {
-                        const float ang = std::atan(L.cur[sd].Length() / vl);
-                        const RE::NiMatrix3& P = u->parent->world.rotate;
-                        const RE::NiMatrix3 now = u->local.rotate;
-                        bool mine = L.haveU[sd];
-                        for (int r = 0; r < 3 && mine; ++r) for (int c2 = 0; c2 < 3; ++c2) if (std::abs(now.entry[r][c2] - L.wroteU[sd].entry[r][c2]) > 1e-5f) { mine = false; break; }
-                        const RE::NiMatrix3 base = mine ? L.baseU[sd] : now;
-                        u->local.rotate = P.Transpose() * AxisAngleM(ax * (ang / al)) * P * base;
-                        L.baseU[sd] = base; L.wroteU[sd] = u->local.rotate; L.haveU[sd] = true;
-                        L.uS[sd] = u->world.translate; L.uR[sd] = ax * (ang / al); L.uOn[sd] = true;   // 2.7.8b
-                        PropWorld(u);   // (2.7.8l)
+                L.ikOn[sd] = false;
+                if (auto* u = L.upper[sd].get(); u && u->parent && L.wrist[sd] && L.wrist[sd]->parent && h != L.wrist[sd].get()) {
+                    // 2.8.0: the arm solved at the shoulder and the elbow (was: turned at the shoulder alone - the arm went to odd places)
+                    auto* w = L.wrist[sd].get();
+                    auto sameM = [](const RE::NiMatrix3& x, const RE::NiMatrix3& y) { for (int r = 0; r < 3; ++r) for (int c2 = 0; c2 < 3; ++c2) if (std::abs(x.entry[r][c2] - y.entry[r][c2]) > 1e-5f) return false; return true; };
+                    // the animation's pose first (a second call this frame finds our own turns on the bones: taken back off)
+                    const RE::NiMatrix3 baseU = (L.haveU[sd] && sameM(u->local.rotate, L.wroteU[sd])) ? L.baseU[sd] : u->local.rotate;
+                    const RE::NiMatrix3 baseF = (L.haveFa[sd] && sameM(h->local.rotate, L.wroteFa[sd])) ? L.baseFa[sd] : h->local.rotate;
+                    const RE::NiMatrix3 baseW = (L.haveR[sd] && sameM(w->local.rotate, L.wroteR[sd])) ? L.baseR[sd] : w->local.rotate;
+                    u->local.rotate = baseU; h->local.rotate = baseF; w->local.rotate = baseW;
+                    PropWorld(u);
+                    const RE::NiPoint3 S = u->world.translate, E = h->world.translate, W = w->world.translate;
+                    const RE::NiMatrix3 Wrot0 = w->world.rotate;   // (the hand's angle as the animation has it)
+                    const float la = (E - S).Length(), lb = (W - E).Length();
+                    RE::NiPoint3 T = W + L.cur[sd];
+                    RE::NiPoint3 st = T - S;
+                    float d = st.Length();
+                    if (la > 2.0f && lb > 2.0f && d > 1e-3f) {
+                        d = std::clamp(d, std::abs(la - lb) + 0.05f, la + lb - 0.05f);   // (out of reach: as near as the arm goes)
+                        RE::NiPoint3 dir = st * (1.0f / st.Length());
+                        T = S + dir * d;
+                        // the elbow swings in the plane the animation bent it in
+                        RE::NiPoint3 pole = (E - S) - dir * (E - S).Dot(dir);
+                        if (pole.SqrLength() < 1e-6f) pole = (W - S).Cross(dir);
+                        pole.Unitize();
+                        const float ca = std::clamp((la * la + d * d - lb * lb) / (2.0f * la * d), -1.0f, 1.0f);
+                        const RE::NiPoint3 E2 = S + dir * (la * ca) + pole * (la * std::sqrt(std::max(0.0f, 1.0f - ca * ca)));
+                        auto turnBetween = [](RE::NiPoint3 x, RE::NiPoint3 y) {   // (the smallest turn taking x onto y)
+                            x.Unitize(); y.Unitize();
+                            RE::NiPoint3 ax = x.Cross(y);
+                            const float sa = ax.Length(), c = std::clamp(x.Dot(y), -1.0f, 1.0f);
+                            return sa > 1e-6f ? AxisAngleM(ax * (std::atan2(sa, c) / sa)) : AxisAngleM(RE::NiPoint3{});
+                        };
+                        const RE::NiMatrix3 R1 = turnBetween(E - S, E2 - S);
+                        const RE::NiMatrix3 PU = u->parent->world.rotate;
+                        u->local.rotate = PU.Transpose() * R1 * PU * baseU;
+                        PropWorld(u);
+                        const RE::NiMatrix3 R2 = turnBetween(w->world.translate - h->world.translate, T - h->world.translate);
+                        const RE::NiMatrix3 PF = h->parent->world.rotate;
+                        h->local.rotate = PF.Transpose() * R2 * PF * baseF;
+                        PropWorld(h);
+                        L.baseU[sd] = baseU; L.wroteU[sd] = u->local.rotate; L.haveU[sd] = true;
+                        L.baseFa[sd] = baseF; L.wroteFa[sd] = h->local.rotate; L.haveFa[sd] = true;
+                        L.ikOn[sd] = true; L.ikS[sd] = S; L.ikE[sd] = h->world.translate; L.ikR1[sd] = R1; L.ikR2[sd] = R2;
+                        L.ikDW[sd] = w->world.translate - W;
+                        // the hand keeps the animation's angle (put on in the wrist's pass below, with any turn of its own)
+                        L.wAnim[sd] = Wrot0;
                         L.applied[sd] = L.cur[sd];
                         continue;
                     }
@@ -1572,14 +1608,16 @@ namespace {
             for (int sd = 0; sd < 2; ++sd) {   // 2.7.7u: then the hand turned at the wrist (its fingers with it)
                 L.rotApplied[sd] = RE::NiPoint3{};
                 auto* w = L.wrist[sd].get();
-                if (!w || !w->parent || L.rot[sd].SqrLength() < 1e-8f) continue;
+                if (!w || !w->parent || (L.rot[sd].SqrLength() < 1e-8f && !L.ikOn[sd])) continue;
                 const RE::NiMatrix3& P = w->parent->world.rotate;
                 {   // 2.7.7z: (as above)
                     const RE::NiMatrix3 now = w->local.rotate;
                     bool mine = L.haveR[sd];
                     for (int r = 0; r < 3 && mine; ++r) for (int c2 = 0; c2 < 3; ++c2) if (std::abs(now.entry[r][c2] - L.wroteR[sd].entry[r][c2]) > 1e-5f) { mine = false; break; }
                     const RE::NiMatrix3 base = mine ? L.baseR[sd] : now;
-                    w->local.rotate = P.Transpose() * AxisAngleM(L.rot[sd]) * P * base;
+                    // 2.8.0: with the arm solved, on the hand's angle as the animation had it (the forearm's new turn taken back off)
+                    if (L.ikOn[sd]) w->local.rotate = P.Transpose() * AxisAngleM(L.rot[sd]) * L.wAnim[sd];
+                    else w->local.rotate = P.Transpose() * AxisAngleM(L.rot[sd]) * P * base;
                     L.baseR[sd] = base; L.wroteR[sd] = w->local.rotate; L.haveR[sd] = true;
                 }
                 PropWorld(w);   // (2.7.8l)
@@ -1696,10 +1734,12 @@ namespace {
                             auto& ob = BallsOf(o, now);
                             auto& os = g_ownerStat[o->GetFormID()]; ++os.frames;
                             RE::NiPoint3 ap[2]{}, uS[2]{}, uR[2]{}, wW[2]{}, wR[2]{}; bool uOn[2]{};
+                            bool ikOn[2]{}; RE::NiPoint3 ikS[2]{}, ikE[2]{}, ikDW[2]{}; RE::NiMatrix3 ikR1[2], ikR2[2];   // 2.8.0
                             RE::NiPoint3 fW2[2][5]{}, fR2[2][5]{};   // 2.7.9o
                             { std::lock_guard l(g_liftx); if (auto it = g_lift.find(o->GetFormID()); it != g_lift.end()) for (int q = 0; q < 2; ++q) {
                                 ap[q] = it->second.applied[q]; uS[q] = it->second.uS[q]; uR[q] = it->second.uR[q]; uOn[q] = it->second.uOn[q];
                                 wW[q] = it->second.wW[q]; wR[q] = it->second.rotApplied[q];
+                                ikOn[q] = it->second.ikOn[q]; ikS[q] = it->second.ikS[q]; ikE[q] = it->second.ikE[q]; ikDW[q] = it->second.ikDW[q]; ikR1[q] = it->second.ikR1[q]; ikR2[q] = it->second.ikR2[q];
                                 for (int f = 0; f < 5; ++f) { fW2[q][f] = it->second.fW[q][f]; fR2[q][f] = it->second.fRot[q][f]; }   // 2.7.9o
                                 // 2.7.9i: his hand as drawn now without the lift - the lift is put on in the pose hook, on other threads,
                                 // at its own moment each frame; read before it this frame, the hand was taken as lifted when it was
@@ -1709,7 +1749,7 @@ namespace {
                                 auto* wq = it->second.wrist[q].get();
                                 if (it->second.drawnOk[q] && wq && (wq->world.translate - it->second.drawnW[q]).SqrLength() > 1e-4f) {
                                     liftStale.insert({ o->GetFormID(), q });
-                                    ap[q] = RE::NiPoint3{}; uOn[q] = false; wR[q] = RE::NiPoint3{};
+                                    ap[q] = RE::NiPoint3{}; uOn[q] = false; wR[q] = RE::NiPoint3{}; ikOn[q] = false;
                                     for (int f = 0; f < 5; ++f) fR2[q][f] = RE::NiPoint3{};
                                 }
                             } }
@@ -1757,6 +1797,10 @@ namespace {
                                     if (B.onHand && wR[B.side].SqrLength() > 1e-10f) q2 = wW[B.side] + AxisAngleM(wR[B.side] * -1.0f) * (q2 - wW[B.side]);
                                     RE::NiPoint3 ca = q2 - ap[B.side];
                                     if (uOn[B.side]) ca = uS[B.side] + AxisAngleM(uR[B.side] * -1.0f) * (q2 - uS[B.side]);
+                                    if (ikOn[B.side]) {   // 2.8.0: the arm's solve taken back off (the hand only moved; the forearm turned at elbow and shoulder)
+                                        if (B.onHand) ca = q2 - ikDW[B.side];
+                                        else { const RE::NiPoint3 p1 = ikE[B.side] + ikR2[B.side].Transpose() * (q2 - ikE[B.side]); ca = ikS[B.side] + ikR1[B.side].Transpose() * (p1 - ikS[B.side]); }
+                                    }
                                     reach.push_back({bp, ca, B.r, o->GetFormID(), B.side, B.finger});
                                     ++os.balls;
                                 }
