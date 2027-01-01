@@ -1329,7 +1329,7 @@ namespace {
             RE::NiPointer<RE::NiAVObject> n; float r; int side;
             RE::NiPointer<RE::NiAVObject> n2{}; float t = 0.0f;   // 2.7.7m: (a point along or past two bones - his palm, a fingertip)
             RE::NiPoint3 Pos() const { const RE::NiPoint3 a = n->world.translate; return n2 ? a + (n2->world.translate - a) * t : a; }
-            int finger = -1; bool onHand = true;   // 2.7.8b: (which finger it is on; on the hand - turned with the wrist - or the forearm)
+            int finger = -1; bool onHand = true; bool knuckle = false;   // (2.8.1: knuckle - a finger's first joint, counted in the hand's lift)   // 2.7.8b: (which finger it is on; on the hand - turned with the wrist - or the forearm)
         };
         struct Balls { const void* root = nullptr; double at = -100.0; std::vector<Ball> b; RE::NiPointer<RE::NiAVObject> pelvis, hand[2], arm[2], idx[2], pinky[2], upper[2], fbase[2][5], ftip[2][5];
                        std::vector<RE::NiPointer<RE::NiAVObject>> gen; };   // (2.7.8d: his schlong's bones, base to tip)   // (2.7.8b: each finger's first joint and its tip)   // (2.7.8a: upper - the upper arm, turned at the shoulder to lift)   // (2.7.7u: idx, pinky - the first knuckles, for the palm's facing)   // (2.7.7o: arm - his forearm, the bone the lift moves)
@@ -1356,6 +1356,7 @@ namespace {
                                     fj[f][j] = o;
                                     h.b.push_back({RE::NiPointer<RE::NiAVObject>(o), f == 0 ? 0.6f : 0.5f, sd});
                                     h.b.back().finger = f;   // 2.7.8b
+                                    h.b.back().knuckle = (j == 0 && f > 0);   // 2.8.1
                                 }
                         for (int f = 0; f <= 4; ++f) {   // 2.7.8b
                             RE::NiAVObject* fb = fj[f][0] ? fj[f][0] : fj[f][1];
@@ -1723,7 +1724,7 @@ namespace {
                 for (auto& b : st.bufs) if (!b.dent.idx.empty()) { has = true; break; }
                 if (!has) continue;
                 auto* a = RE::TESForm::LookupByID<RE::Actor>(id);
-                struct RB { RE::NiPoint3 c, ca; float r; RE::FormID who; int side; int finger; };
+                struct RB { RE::NiPoint3 c, ca; float r; RE::FormID who; int side; int finger; bool knuckle = false; };
                 std::vector<RB> reach;
                 if (g_perf.handPress && a && a->Is3DLoaded() && g_inScene.contains(id)) {
                     auto& me = BallsOf(a, now);
@@ -1801,7 +1802,7 @@ namespace {
                                         if (B.onHand) ca = q2 - ikDW[B.side];
                                         else { const RE::NiPoint3 p1 = ikE[B.side] + ikR2[B.side].Transpose() * (q2 - ikE[B.side]); ca = ikS[B.side] + ikR1[B.side].Transpose() * (p1 - ikS[B.side]); }
                                     }
-                                    reach.push_back({bp, ca, B.r, o->GetFormID(), B.side, B.finger});
+                                    reach.push_back({bp, ca, B.r, o->GetFormID(), B.side, B.finger, B.knuckle});
                                     ++os.balls;
                                 }
                             }
@@ -2121,7 +2122,7 @@ namespace {
                         // 2.7.9z7: the lift from his palm, wrist and forearm only - the fingers turn up out of his skin by themselves. A finger
                         // sunk deep lifted the whole arm by its depth (the hand floated off him at "Lifted at most" 15), and each finger reading
                         // in and out moved the whole arm (the arms shook in the hug and the grope); held to 5 instead, the palm sank in past it
-                        if (need > from && reach[bi].finger < 0) {
+                        if (need > from && (reach[bi].finger < 0 || reach[bi].knuckle)) {   // (2.8.1: and the knuckles - the front of the hand sank in, and its fingers lost his skin)
                             auto& lx = liftNeed[{reach[bi].who, reach[bi].side}];
                             if (need - from > lx.first) lx.first = need - from;
                             lx.second += nearN[bi] * (need - from);
@@ -2175,7 +2176,7 @@ namespace {
                             const float left = v.pen[f] - std::max(0.0f, L.cur[k.second].Dot(nn));
                             if (al > 1e-5f && dl > 0.5f && left > 0.05f) {
                                 L.fAxis[k.second][f] = ax * (1.0f / al);
-                                want = std::min(std::atan((left + (f >= 3 ? 0.9f : 0.35f)) / dl), f == 0 ? 0.6f : (f >= 3 ? 0.95f : 0.75f));   // (2.7.9z5: ring / little 0.9 clear and up to 0.95 - "turn around" still had them in)   // (2.7.9z2: clear of his skin - they dug in a little; 2.7.9z3: the ring and little fingers 0.6 - they still did)   // (2.7.9u: just to touching again - past it the fingers lifted off his skin)   // (2.7.9r: a little past touching, and the thumb up to 40 degrees - it still dug in at 29)
+                                want = std::min(std::atan((left + (f >= 3 ? 0.9f : 0.5f)) / dl), f == 0 ? 0.9f : (f >= 3 ? 1.3f : 1.2f));   // (2.8.1: turned up to ~70 degrees (thumb ~50) and 0.5 clear - in the recording the fingers still lay in him: 43 degrees was too little on a curved hip)   // (2.7.9z5: ring / little 0.9 clear and up to 0.95 - "turn around" still had them in)   // (2.7.9z2: clear of his skin - they dug in a little; 2.7.9z3: the ring and little fingers 0.6 - they still did)   // (2.7.9u: just to touching again - past it the fingers lifted off his skin)   // (2.7.9r: a little past touching, and the thumb up to 40 degrees - it still dug in at 29)
                             }
                         }
                         // 2.7.9z6: a finger that read as in his skin keeps its turn 0.5 s after it stops reading so - with the hand still
@@ -2258,11 +2259,21 @@ namespace {
                                             if (L.uOn[sd]) pn = AxisAngleM(L.uR[sd] * -1.0f) * pn;   // 2.7.8g: (and the shoulder's turn - left on, the palm's turn chased it: the hand jittered)
                                             RE::NiPoint3 n = skinN; n.Unitize();     // (his skin's outward facing there)
                                             const RE::NiPoint3 in = n * -1.0f;
-                                            if (pn.Dot(in) < 0.0f) pn = pn * -1.0f;              // (whichever side of the hand faces him)
+                                            // 2.8.1: the palm's own side, found by the way the middle finger curls (fingers curl towards the palm) - not
+                                            // "whichever side faces him": a hand with its back to him turned its back flat onto him, the wrong way round
+                                            {
+                                                RE::NiPoint3 curl{};
+                                                if (bb.fbase[sd][2] && bb.ftip[sd][2]) curl = bb.ftip[sd][2]->world.translate - bb.fbase[sd][2]->world.translate;
+                                                const RE::NiPoint3 along = bb.idx[sd]->world.translate - wr;
+                                                const float alen2 = along.SqrLength();
+                                                if (alen2 > 1e-6f) curl = curl - along * (curl.Dot(along) / alen2);
+                                                if (curl.SqrLength() > 0.01f) { curl = AxisAngleM(L.rotApplied[sd] * -1.0f) * curl; if (pn.Dot(curl) < 0.0f) pn = pn * -1.0f; }
+                                                else if (pn.Dot(in) < 0.0f) pn = pn * -1.0f;   // (fingers straight: as before)
+                                            }
                                             RE::NiPoint3 ax = pn.Cross(in);
                                             const float sa = ax.Length(), ca = std::clamp(pn.Dot(in), -1.0f, 1.0f);
                                             if (sa > 1e-4f) {
-                                                const float ang = std::min(std::atan2(sa, ca), std::clamp(g_perf.handTurnMax, 0.0f, 80.0f) * 0.0174533f);   // (2.7.9z: its own setting - was 35)
+                                                const float ang = std::min(std::atan2(sa, ca), std::clamp(g_perf.handTurnMax, 0.0f, 90.0f) * 0.0174533f);   // (2.7.9z: its own setting - was 35)
                                                 wantR = ax * (ang / sa);
                                             }
                                         }
@@ -5731,7 +5742,7 @@ namespace Engine {
             else if (k == "handPressSoft") p.handPressSoft = std::clamp(v, 0.0f, 4.0f); else if (k == "handLift") p.handLift = b;
             else if (k == "handLiftMax") p.handLiftMax = std::clamp(v, 0.5f, 15.0f);
             else if (k == "handRest") p.handRest = b; else if (k == "handRestMax") p.handRestMax = std::clamp(v, 0.5f, 12.0f);   // 2.7.9w
-            else if (k == "handTurnMax") p.handTurnMax = std::clamp(v, 0.0f, 80.0f);   // 2.7.9z
+            else if (k == "handTurnMax") p.handTurnMax = std::clamp(v, 0.0f, 90.0f);   // 2.7.9z
         }
     }
     bool PerfSection() { return false; }   // 2.7.9p: (the General page drew it - its own Performance page now)
@@ -5930,7 +5941,7 @@ namespace Engine {
             help("A hand the animation holds just above his skin is brought down onto it, its palm turned to lie along it "
                  "(the whole arm moves, not only the hand).");
             if (p.handRest) ch |= Tr::SliderFloat("From at most this far above", &p.handRestMax, 0.5f, 12.0f, "%.1f units");
-            ch |= Tr::SliderFloat("Turn the hand to lie on his skin, at most", &p.handTurnMax, 0.0f, 80.0f, "%.0f degrees");   // 2.7.9z
+            ch |= Tr::SliderFloat("Turn the hand to lie on his skin, at most", &p.handTurnMax, 0.0f, 90.0f, "%.0f degrees");   // 2.7.9z
             help("How far a hand on him (or resting just above him) is turned at the wrist so its palm lies along his skin. 0 = never turned; "
                  "higher lets a hand the animation holds at a steep angle turn flat onto him.");
             ImGuiMCP::Unindent();
