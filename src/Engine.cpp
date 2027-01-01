@@ -445,7 +445,12 @@ namespace {
             m.did[k] = true;
             m.have = true;
             for (size_t i = static_cast<size_t>(k); i < nc; ++i)   // the bones from here to the tip follow at once
-                if (auto* qn = Node(root, chain[i])) qn->UpdateWorldData(&ud);
+                if (auto* qn = Node(root, chain[i])) {   // (2.8.1: the headers CI now uses take the update data by reference, older ones by pointer)
+                    [](auto* x, RE::NiUpdateData& d) {   // (a template, so the branch the headers don't have is never compiled)
+                        if constexpr (requires { x->UpdateWorldData(&d); }) x->UpdateWorldData(&d);
+                        else x->UpdateWorldData(d);
+                    }(qn, ud);
+                }
         }
         if (!any && !on) {   // eased all the way back and no longer asked for: forget him
             g_guideMem.erase(beast->GetFormID());
