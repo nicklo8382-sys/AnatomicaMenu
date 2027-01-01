@@ -29,6 +29,14 @@
 namespace {
     using clock = std::chrono::steady_clock;
 
+    // 2.8.1: newer CommonLib takes the update data by reference, older by pointer - a template, so only the form the
+    // headers have is compiled
+    template <class T>
+    void UpdWorld(T* n, RE::NiUpdateData& d) {
+        if constexpr (requires { n->UpdateWorldData(&d); }) n->UpdateWorldData(&d);
+        else n->UpdateWorldData(d);
+    }
+
     // opening directions in the actor's (skin) space - same as the gape morph was built with
     const RE::NiPoint3 kF1{0.99999964f, -0.00066655f, -0.00053324f};
     const RE::NiPoint3 kF2{-0.00040875f, -0.92233755f, 0.38638488f};
@@ -444,7 +452,7 @@ namespace Wink {
                 l.x *= inv; l.y *= inv; l.z *= inv;
             }
             const RE::NiPoint3 want{s.base[b].x + l.x, s.base[b].y + l.y, s.base[b].z + l.z};
-            if (!same(want, cur)) { nodes[b]->local.translate = want; nodes[b]->UpdateWorldData(&ud); }
+            if (!same(want, cur)) { nodes[b]->local.translate = want; UpdWorld(nodes[b], ud); }
             s.wrote[b] = want;
             s.wroteW[b] = nodes[b]->world.translate;
         }
@@ -465,7 +473,7 @@ namespace Wink {
                 l.x *= inv; l.y *= inv; l.z *= inv;
             }
             const RE::NiPoint3 want{s.bBase[k].x + l.x, s.bBase[k].y + l.y, s.bBase[k].z + l.z};
-            if (!same(want, cur)) { n->local.translate = want; n->UpdateWorldData(&ud); }
+            if (!same(want, cur)) { n->local.translate = want; UpdWorld(n, ud); }
             s.bWrote[k] = want;
         }
         s.dTouched = any;
