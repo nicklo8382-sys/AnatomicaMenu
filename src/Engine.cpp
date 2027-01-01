@@ -2073,7 +2073,7 @@ namespace {
             }
             {   // 2.7.7f: the hands' lifts, eased (up quickly, back down a little slower)
                 const float lmax = g_perf.handLift ? std::clamp(g_perf.handLiftMax, 0.0f, 15.0f) : 0.0f;
-                const float kin = 1.0f - std::exp(-dt / 0.12f), kout = 1.0f - std::exp(-dt / 0.3f);   // (2.7.8a: slower - the hands twitched)
+                const float kin = 1.0f - std::exp(-dt / 0.06f), kout = 1.0f - std::exp(-dt / 0.3f);   // (2.7.8a: slower - the hands twitched; 2.7.9z3: up in 0.06 s - a groping arm moving in sank in before the lift caught up, back out slow as before)
                 std::lock_guard l(g_liftx);
                 for (auto& [k, v] : liftNeed) {
                     auto& L = g_lift[k.first];
@@ -2114,7 +2114,7 @@ namespace {
                             const float left = v.pen[f] - std::max(0.0f, L.cur[k.second].Dot(nn));
                             if (al > 1e-5f && dl > 0.5f && left > 0.05f) {
                                 L.fAxis[k.second][f] = ax * (1.0f / al);
-                                want = std::min(std::atan((left + 0.3f) / dl), f == 0 ? 0.6f : 0.75f);   // (2.7.9z2: + 0.3 clear of his skin - they dug in a little)   // (2.7.9u: just to touching again - past it the fingers lifted off his skin)   // (2.7.9r: a little past touching, and the thumb up to 40 degrees - it still dug in at 29)
+                                want = std::min(std::atan((left + (f >= 3 ? 0.6f : 0.35f)) / dl), f == 0 ? 0.6f : 0.75f);   // (2.7.9z2: clear of his skin - they dug in a little; 2.7.9z3: the ring and little fingers 0.6 - they still did)   // (2.7.9u: just to touching again - past it the fingers lifted off his skin)   // (2.7.9r: a little past touching, and the thumb up to 40 degrees - it still dug in at 29)
                             }
                         }
                         // 2.7.9z2: the fingers eased slower than the hand (0.2 s up, 0.45 s back) and a change under 0.03 (under 2 degrees)
