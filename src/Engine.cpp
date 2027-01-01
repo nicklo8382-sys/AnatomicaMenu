@@ -1675,6 +1675,7 @@ namespace {
             std::set<std::pair<RE::FormID, int>> liftStale;   // 2.7.9i: hands read this frame without their lift (see below)
             std::map<std::pair<RE::FormID, int>, std::pair<float, RE::NiPoint3>> liftNeed;   // 2.7.7f: (most past the dent, which way)
             std::map<std::pair<RE::FormID, int>, std::pair<float, float>> liftSum;           // 2.7.8j: (sum of each point's need, sum of its square)
+            std::set<std::pair<RE::FormID, int>> touching;   // 2.7.9z8: (hands with any point - a finger too - in his skin: never pulled down)
             std::map<std::pair<RE::FormID, int>, std::pair<float, RE::NiPoint3>> restNeed;   // 2.7.9w: (the palm's nearest gap to his skin, its facing there)
             struct FingerNeed { float pen[5]{ -1e9f, -1e9f, -1e9f, -1e9f, -1e9f }; RE::NiPoint3 n[5]; bool seen[5]{}; };
             std::map<std::pair<RE::FormID, int>, FingerNeed> fingerNeed;   // 2.7.8b: each finger's deepest point as drawn now
@@ -2067,7 +2068,7 @@ namespace {
                             if (nearPen[bi] > 0.0f) fnd.n[fi2] += nearN[bi] * nearPen[bi];
                             fnd.seen[fi2] = true;
                         }
-                        if (need > 0.0f) { auto& os2 = g_ownerStat[reach[bi].who]; ++os2.touching; os2.need = std::max(os2.need, need); }
+                        if (need > 0.0f) { auto& os2 = g_ownerStat[reach[bi].who]; ++os2.touching; os2.need = std::max(os2.need, need); touching.insert({reach[bi].who, reach[bi].side}); }
                         // 2.7.9w: the palm held just above his skin (where the animation has it): how near its nearest point comes
                         if (g_perf.handRest && reach[bi].finger < 0 && need > -std::clamp(g_perf.handRestMax, 0.5f, 12.0f) && need <= from) {
                             auto& rn = restNeed[{reach[bi].who, reach[bi].side}];
@@ -2182,7 +2183,10 @@ namespace {
                         // to frame (a groping hand at the edge of touching), the lift and the palm's turn eased in and out - the jitter
                         RE::NiPoint3 skinN{};
                         if (auto f = liftNeed.find({it->first, sd}); f != liftNeed.end() && lmax > 0.0f) skinN = f->second.second;
-                        else if (auto r = restNeed.find({it->first, sd}); r != restNeed.end() && r->second.second.SqrLength() > 1e-8f) {
+                        // 2.7.9z8: a hand resting only when no part of it is in his skin - with its fingers in him and its palm above, the rest
+                        // pulled the palm down (into him) while the lift pushed it out, one and then the other: it worked or it didn't, and
+                        // sank in
+                        else if (auto r = restNeed.find({it->first, sd}); r != restNeed.end() && r->second.second.SqrLength() > 1e-8f && !touching.contains({it->first, sd})) {
                             skinN = r->second.second;
                             RE::NiPoint3 n = skinN; n.Unitize();
                             const float gap = -r->second.first;   // (how far above his skin the palm's nearest point is)
