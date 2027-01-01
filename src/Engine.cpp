@@ -1475,6 +1475,9 @@ namespace {
             RE::NiPoint3 fW[2][5], fRot[2][5];
             // 2.7.9w: the last aim (lift or rest and his skin's facing there), kept a moment when a frame finds none
             RE::NiPoint3 holdWant[2], holdN[2]; double holdT[2]{};
+            // 2.7.9z2: his forearm's twist bones carry part of the wrist's turn (about his forearm's length) - turned at the wrist alone
+            // the skin there twisted sharply: the "broken hand" look
+            RE::NiPointer<RE::NiAVObject> tw[2][2]; RE::NiMatrix3 wroteTw[2][2], baseTw[2][2]; bool haveTw[2][2]{}, twLooked[2]{};
         };
         RE::NiMatrix3 AxisAngleM(const RE::NiPoint3& v) {   // 2.7.7u: (Rodrigues: a turn of |v| about v)
             RE::NiMatrix3 m;
@@ -1581,6 +1584,34 @@ namespace {
                 PropWorld(w);   // (2.7.8l)
                 L.rotApplied[sd] = L.rot[sd];
                 L.wW[sd] = w->world.translate;   // 2.7.8b
+                {   // 2.7.9z2: the twist about his forearm shared with its two twist bones (60% / 30% - the wrist keeps its own full turn)
+                    if (!L.twLooked[sd]) {
+                        L.twLooked[sd] = true;
+                        static const char* kT[2][2] = {{"NPC L ForearmTwist2 [LLt2]", "NPC L ForearmTwist1 [LLt1]"}, {"NPC R ForearmTwist2 [RLt2]", "NPC R ForearmTwist1 [RLt1]"}};
+                        if (auto* root = a->Get3D(false))
+                            for (int k = 0; k < 2; ++k)
+                                if (auto* o = root->GetObjectByName(RE::BSFixedString(kT[sd][k]))) L.tw[sd][k] = RE::NiPointer<RE::NiAVObject>(o);
+                    }
+                    RE::NiPoint3 ax = w->world.translate - (w->parent ? w->parent->world.translate : w->world.translate);
+                    const float axl = ax.Length();
+                    if (axl > 1e-3f) {
+                        ax = ax * (1.0f / axl);
+                        const float twist = L.rot[sd].Dot(ax);
+                        static const float kK[2] = {0.6f, 0.3f};
+                        for (int k = 0; k < 2; ++k) {
+                            auto* t = L.tw[sd][k].get();
+                            if (!t || !t->parent || std::abs(twist) < 1e-4f) continue;
+                            const RE::NiMatrix3& TP = t->parent->world.rotate;
+                            const RE::NiMatrix3 now = t->local.rotate;
+                            bool mine = L.haveTw[sd][k];
+                            for (int r = 0; r < 3 && mine; ++r) for (int c2 = 0; c2 < 3; ++c2) if (std::abs(now.entry[r][c2] - L.wroteTw[sd][k].entry[r][c2]) > 1e-5f) { mine = false; break; }
+                            const RE::NiMatrix3 base = mine ? L.baseTw[sd][k] : now;
+                            t->local.rotate = TP.Transpose() * AxisAngleM(ax * (twist * kK[k])) * TP * base;
+                            L.baseTw[sd][k] = base; L.wroteTw[sd][k] = t->local.rotate; L.haveTw[sd][k] = true;
+                            PropWorld(t);
+                        }
+                    }
+                }
             }
             for (int sd = 0; sd < 2; ++sd)   // 2.7.8b: then each finger turned up out of his skin at its first joint
                 for (int f = 0; f < 5; ++f) {
@@ -2083,10 +2114,15 @@ namespace {
                             const float left = v.pen[f] - std::max(0.0f, L.cur[k.second].Dot(nn));
                             if (al > 1e-5f && dl > 0.5f && left > 0.05f) {
                                 L.fAxis[k.second][f] = ax * (1.0f / al);
-                                want = std::min(std::atan(left / dl), f == 0 ? 0.6f : 0.75f);   // (2.7.9u: just to touching again - past it the fingers lifted off his skin)   // (2.7.9r: a little past touching, and the thumb up to 40 degrees - it still dug in at 29)
+                                want = std::min(std::atan((left + 0.3f) / dl), f == 0 ? 0.6f : 0.75f);   // (2.7.9z2: + 0.3 clear of his skin - they dug in a little)   // (2.7.9u: just to touching again - past it the fingers lifted off his skin)   // (2.7.9r: a little past touching, and the thumb up to 40 degrees - it still dug in at 29)
                             }
                         }
-                        ang += (want - ang) * (want > ang ? kin : kout);
+                        // 2.7.9z2: the fingers eased slower than the hand (0.2 s up, 0.45 s back) and a change under 0.03 (under 2 degrees)
+                        // left alone - after a while in a scene they twitched with every small change in how deep they read
+                        {
+                            const float kfi = 1.0f - std::exp(-dt / 0.2f), kfo = 1.0f - std::exp(-dt / 0.45f);
+                            if (std::abs(want - ang) > 0.03f || want == 0.0f) ang += (want - ang) * (want > ang ? kfi : kfo);
+                        }
                         if (want == 0.0f && ang < 1e-3f) ang = 0.0f;
                     }
                 }
