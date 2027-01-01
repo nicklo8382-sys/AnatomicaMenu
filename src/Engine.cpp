@@ -1778,6 +1778,18 @@ namespace {
                 if (a) { auto& me = BallsOf(a, now); if (me.pelvis) pelvisW = me.pelvis->world.translate;
                          for (auto& gb : me.gen) if (gb) genP.push_back(gb->world.translate);
                          g_schlongBones = std::max<long>(g_schlongBones, static_cast<long>(genP.size())); }
+                // 2.7.9z7: "outward" for his skin is away from his spine's line (pelvis to chest), not from his pelvis alone - the underside
+                // of his chest faces down towards his pelvis, so it read as facing inward: hands on his stomach under it pulled it down
+                // over them (the dent under his pecs in the cuddle)
+                RE::NiPoint3 chestW = pelvisW; bool haveChest = false;
+                if (a) if (auto* r3 = a->Get3D(false)) if (auto* sp = r3->GetObjectByName(RE::BSFixedString("NPC Spine2 [Spn2]"))) { chestW = sp->world.translate; haveChest = true; }
+                auto midOf = [&](const RE::NiPoint3& x) {
+                    if (!haveChest) return pelvisW;
+                    const RE::NiPoint3 ax = chestW - pelvisW;
+                    const float l2 = ax.Dot(ax);
+                    const float t = l2 > 1e-4f ? std::clamp((x - pelvisW).Dot(ax) / l2, 0.0f, 1.0f) : 0.0f;
+                    return pelvisW + ax * t;
+                };
                 std::map<const void*, std::vector<RE::NiPoint3>> wantOf;   // 2.7.7m: (worked out once a shape - its buffers hold the same skin)
                 // 2.7.9: the hip correction - the player always, anyone else in a scene
                 const bool hipOn = g_hipGain > 0.0f && a && (a->IsPlayerRef() || g_inScene.contains(id));
@@ -1875,7 +1887,7 @@ namespace {
                                 const float nl0 = nw0.Length();
                                 if (nl0 > 1e-6f) {
                                     nw0 = nw0 * (1.0f / nl0);
-                                    if (nw0.Dot(x0 - pelvisW) < 0.0f) nw0 = nw0 * -1.0f;
+                                    if (nw0.Dot(x0 - midOf(x0)) < 0.0f) nw0 = nw0 * -1.0f;   // (2.7.9z7)
                                 }
                                 bool pressNear = false;
                                 for (std::size_t bi = 0; bi < reach.size(); ++bi) {
@@ -1908,7 +1920,7 @@ namespace {
                             // lay below it, and the skin over it was pushed away from that centre: outward, over the finger (no dent)
                             RE::NiPoint3 nw = A * D.n[q];
                             { const float nl = nw.Length(); if (nl < 1e-6f) continue; nw = nw * (1.0f / nl); }
-                            if (nw.Dot(x - pelvisW) < 0.0f) nw = nw * -1.0f;   // (outward: away from his middle)
+                            if (nw.Dot(x - midOf(x)) < 0.0f) nw = nw * -1.0f;   // (outward: away from his middle - 2.7.9z7: his spine's line)
                             // 2.7.8e: never round the root of his schlong - "away from his middle" points the wrong way in his groin, and
                             // a hand there (a handjob) pulled his groin skin out towards it in a flap
                             if (genP.size() >= 2) {
@@ -2061,7 +2073,10 @@ namespace {
                             auto& rn = restNeed[{reach[bi].who, reach[bi].side}];
                             if (rn.second.SqrLength() == 0.0f || need > rn.first) rn = { need, nearN[bi] };
                         }
-                        if (need > from) {
+                        // 2.7.9z7: the lift from his palm, wrist and forearm only - the fingers turn up out of his skin by themselves. A finger
+                        // sunk deep lifted the whole arm by its depth (the hand floated off him at "Lifted at most" 15), and each finger reading
+                        // in and out moved the whole arm (the arms shook in the hug and the grope); held to 5 instead, the palm sank in past it
+                        if (need > from && reach[bi].finger < 0) {
                             auto& lx = liftNeed[{reach[bi].who, reach[bi].side}];
                             if (need - from > lx.first) lx.first = need - from;
                             lx.second += nearN[bi] * (need - from);
