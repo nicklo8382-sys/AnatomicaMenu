@@ -1477,6 +1477,7 @@ namespace {
             RE::NiPoint3 holdWant[2], holdN[2]; double holdT[2]{};
             // 2.7.9z2: his forearm's twist bones carry part of the wrist's turn (about his forearm's length) - turned at the wrist alone
             // the skin there twisted sharply: the "broken hand" look
+            double fSeenT[2][5]{};   // 2.7.9z6: when each finger last read as in his skin
             RE::NiPointer<RE::NiAVObject> tw[2][2]; RE::NiMatrix3 wroteTw[2][2], baseTw[2][2]; bool haveTw[2][2]{}, twLooked[2]{};
         };
         RE::NiMatrix3 AxisAngleM(const RE::NiPoint3& v) {   // 2.7.7u: (Rodrigues: a turn of |v| about v)
@@ -2117,6 +2118,11 @@ namespace {
                                 want = std::min(std::atan((left + (f >= 3 ? 0.9f : 0.35f)) / dl), f == 0 ? 0.6f : (f >= 3 ? 0.95f : 0.75f));   // (2.7.9z5: ring / little 0.9 clear and up to 0.95 - "turn around" still had them in)   // (2.7.9z2: clear of his skin - they dug in a little; 2.7.9z3: the ring and little fingers 0.6 - they still did)   // (2.7.9u: just to touching again - past it the fingers lifted off his skin)   // (2.7.9r: a little past touching, and the thumb up to 40 degrees - it still dug in at 29)
                             }
                         }
+                        // 2.7.9z6: a finger that read as in his skin keeps its turn 0.5 s after it stops reading so - with the hand still
+                        // moving over him ("turn around"), the ring and little fingers read in and out every few frames and turned up and
+                        // down with it (the jitter)
+                        if (want > 0.0f) L.fSeenT[k.second][f] = now;
+                        else if (now - L.fSeenT[k.second][f] < 0.5) want = ang;
                         // 2.7.9z2: the fingers eased slower than the hand (0.2 s up, 0.45 s back) and a change under 0.03 (under 2 degrees)
                         // left alone - after a while in a scene they twitched with every small change in how deep they read
                         {
@@ -2207,7 +2213,7 @@ namespace {
                         if (L.cur[sd].SqrLength() > 0.0f || L.applied[sd].SqrLength() > 0.0f) live = true;
                         g_liftMost = std::max(g_liftMost, L.cur[sd].Length());
                     }
-                    for (int sd = 0; sd < 2; ++sd) for (int f = 0; f < 5; ++f) if (L.fAng[sd][f] > 1e-4f) { live = true; if (!held[sd] && !fingerNeed.contains({it->first, sd})) L.fAng[sd][f] = std::max(0.0f, L.fAng[sd][f] - dt * (liftNeed.contains({it->first, sd}) ? 0.4f : 3.0f)); }   // 2.7.9j: slowly while his hand is still on him - a finger turned out of reach dropped back at full speed, went into his skin, turned up again and so on: the thumb jittered (quickly once the hand has left him, as before)   // 2.7.8b (2.7.8c: quicker)
+                    for (int sd = 0; sd < 2; ++sd) for (int f = 0; f < 5; ++f) if (L.fAng[sd][f] > 1e-4f) { live = true; if (!held[sd] && !fingerNeed.contains({it->first, sd}) && now - L.fSeenT[sd][f] > 0.5) L.fAng[sd][f] = std::max(0.0f, L.fAng[sd][f] - dt * (liftNeed.contains({it->first, sd}) ? 0.4f : 3.0f)); }   // 2.7.9j: slowly while his hand is still on him - a finger turned out of reach dropped back at full speed, went into his skin, turned up again and so on: the thumb jittered (quickly once the hand has left him, as before)   // 2.7.8b (2.7.8c: quicker)
                     if (live) ++g_liftFrames;
                     if (!live) it = g_lift.erase(it); else ++it;
                 }
