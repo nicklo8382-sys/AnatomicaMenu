@@ -2169,7 +2169,7 @@ namespace {
                             if (gap > 0.15f) { want = n * -std::min(gap - 0.1f, std::clamp(g_perf.handRestMax, 0.5f, 12.0f)); ++g_restPulled; }
                         }
                         if (skinN.SqrLength() > 1e-8f) { L.holdWant[sd] = want; L.holdN[sd] = skinN; L.holdT[sd] = now; }
-                        else if (now - L.holdT[sd] < 0.25 && L.holdN[sd].SqrLength() > 1e-8f) { want = L.holdWant[sd]; skinN = L.holdN[sd]; }
+                        else if (now - L.holdT[sd] < 0.6 && L.holdN[sd].SqrLength() > 1e-8f) { want = L.holdWant[sd]; skinN = L.holdN[sd]; }   // (2.7.9z4: 0.6 s - a swaying arm lost his skin for longer than 0.25 s, the lift let go and the hand settled inside him)
                         L.cur[sd] += (want - L.cur[sd]) * (want.SqrLength() >= L.cur[sd].SqrLength() ? kin : kout);
                         {   // 2.7.7u: the palm laid along his skin - the palm's facing (from the wrist and the first knuckles of the
                             // index and little fingers, as the animation had them: the turn already put on taken back off) turned to face
