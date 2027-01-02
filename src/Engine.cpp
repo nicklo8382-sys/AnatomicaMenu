@@ -2236,10 +2236,10 @@ namespace {
                                         const float nl = nn.Length();
                                         if (nl < 1e-5f) continue;
                                         const float c = nn.Dot(u) / nl;
-                                        if (c > 0.35f) t = std::max(t, nd / c);
+                                        if (c > 0.6f) t = std::max(t, nd / c);   // (2.8.3: 0.6 - at 0.35 a point facing well off lifted the hand nearly 3x its depth: "After Dark"'s hand floated off him)
                                     }
                                 const float agree = std::clamp(dl / sm->second.first, 0.0f, 1.0f);   // 1: all one way
-                                mag = std::max(t, f->second.first * 0.5f) * Smooth(std::clamp((agree - 0.1f) / 0.3f, 0.0f, 1.0f));
+                                mag = std::clamp(t, f->second.first * 0.5f, f->second.first * 1.3f) * Smooth(std::clamp((agree - 0.1f) / 0.3f, 0.0f, 1.0f));
                             }
                             if (dl > 1e-5f) want = f->second.second * (std::min(mag, lmax) / dl);
                         }
