@@ -60,12 +60,12 @@ namespace Engine {
         bool liveSkipTiny = true;   // 2.7.6c: a frame's write skipped when the shapes barely changed since the last one
         int liveMaxRate = 0;        // 2.7.6c: the smoothest men written at most this many times a second (0 = every frame)
         float liveJiggle = 0.0f;    // 2.7.6: soft settle (2.7.9u: off by default - the spring lagged every stroke and the moving bulge showed small; it's full when still) - the smoothest men's shapes on a spring (0 = none, 1 = most wobble)
-        bool handPress = true;      // 2.7.7: hands (and fingers) press dents into his butt instead of sinking through it (live shapes)
+        bool handPress = false;     // (2.8.4: off by default)      // 2.7.7: hands (and fingers) press dents into his butt instead of sinking through it (live shapes)
         float handPressMax = 2.5f;  // ... pressed in at most this far (units)
         float handPressSoft = 1.2f; // ... how far round the hand the skin is drawn in with it (units)
-        bool handLift = true;       // 2.7.7f: a hand the animation sinks deeper than that is lifted back onto his skin
+        bool handLift = false;      // (2.8.3: off by default for release - being reworked)       // 2.7.7f: a hand the animation sinks deeper than that is lifted back onto his skin
         float handLiftMax = 4.0f;   // ... by at most this far (units)
-        bool handRest = true;       // 2.7.9w: a hand the animation holds just above his skin is brought down onto it, its palm laid along it
+        bool handRest = false;      // (2.8.3: off by default for release - being reworked)       // 2.7.9w: a hand the animation holds just above his skin is brought down onto it, its palm laid along it
         float handRestMax = 6.0f;   // ... from at most this far above (units) (2.7.9z: 6 - the thigh pose held it 2.5-4 above)
         float handTurnMax = 0.0f;   // 2.7.9z: the hand turned at the wrist to lie along his skin, at most this many degrees (2.7.9z2: 0 by default - the animation's own angle looked right)
     };

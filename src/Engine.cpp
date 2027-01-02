@@ -2113,7 +2113,7 @@ namespace {
                         // facing there): the deeper of the two
                         // (2.7.8b: the drawn hand's depth no longer added - with the animation's place worked out exactly it only fed the
                         // lift back into itself)
-                        if (reach[bi].finger >= 0) {   // 2.7.8b (2.7.9o: where the animation has it - not as drawn, with its own turn on)
+                        if (reach[bi].finger >= 0 && g_perf.handLift) {   // 2.7.8b (2.7.9o: where the animation has it - not as drawn, with its own turn on) (2.8.3: with the lift only - off, the fingers are left as the animation has them)
                             auto& fnd = fingerNeed[{reach[bi].who, reach[bi].side}];
                             const int fi2 = reach[bi].finger;
                             fnd.pen[fi2] = std::max(fnd.pen[fi2], nearPen[bi]);
@@ -5769,9 +5769,9 @@ namespace Engine {
             else if (k == "liveReach") p.liveReach = std::clamp(v, 5.0f, 60.0f); else if (k == "liveNormals") p.liveNormals = b; else if (k == "liveSkipTiny") p.liveSkipTiny = b;
             else if (k == "liveMaxRate") p.liveMaxRate = std::clamp(i, 0, 60); else if (k == "liveJiggle") p.liveJiggle = std::clamp(v, 0.0f, 1.0f);
             else if (k == "handPress") p.handPress = b; else if (k == "handPressMax") p.handPressMax = std::clamp(v, 0.2f, 6.0f);
-            else if (k == "handPressSoft") p.handPressSoft = std::clamp(v, 0.0f, 4.0f); else if (k == "handLift") p.handLift = b;
+            else if (k == "handPressSoft") p.handPressSoft = std::clamp(v, 0.0f, 4.0f); else if (k == "handLift") { p.handLift = false; (void)b; }   // (2.8.4: hand guidance kept off while it is reworked)
             else if (k == "handLiftMax") p.handLiftMax = std::clamp(v, 0.5f, 15.0f);
-            else if (k == "handRest") p.handRest = b; else if (k == "handRestMax") p.handRestMax = std::clamp(v, 0.5f, 12.0f);   // 2.7.9w
+            else if (k == "handRest") { p.handRest = false; (void)b; }   // (2.8.4) else if (k == "handRestMax") p.handRestMax = std::clamp(v, 0.5f, 12.0f);   // 2.7.9w
             else if (k == "handTurnMax") p.handTurnMax = std::clamp(v, 0.0f, 90.0f);   // 2.7.9z
         }
     }
@@ -5951,8 +5951,8 @@ namespace Engine {
         };
         bool ch = false;
         auto& p = g_perf;
-        Tr::TextWrapped("His partners' hands and fingers on his skin: pressing small dents where they hold him, and lifted back out "
-                        "onto his skin where an animation sinks them in. They need live body shapes (Performance page).");
+        Tr::TextWrapped("His partners' hands and fingers on his skin: pressing small dents where they hold him. It needs live body "
+                        "shapes (Performance page).");
         if (!p.live) Tr::TextDisabled("Live body shapes are off: hands sink in as the animation has them.");
         ch |= Tr::Checkbox("Hands press into his skin", &p.handPress);   // 2.7.7 (2.7.7l: his hips, waist and thighs too)
         help("His partners' hands and fingers push dents into his butt, hips, waist and thighs where they touch, instead of "
@@ -5963,6 +5963,8 @@ namespace Engine {
             help("How deep a dent can go. A hand placed deeper than this still shows through.");
             ch |= Tr::SliderFloat("Skin drawn in round the hand", &p.handPressSoft, 0.0f, 4.0f, "%.1f units");
             help("How far round the hand the skin is drawn in with the dent. 0 = only where the hand is.");
+            constexpr bool kHandGuide = false;   // 2.8.4: hand guidance (lift, rest, turn) hidden and kept off until it is reworked - the code stays
+            if (kHandGuide) {
             ch |= Tr::Checkbox("Lift hands onto his skin", &p.handLift);   // 2.7.7f
             help("A hand the animation puts deeper than the dent can go is moved back out onto his skin (the whole hand, fingers and all), "
                  "so it rests on top instead of sinking in.");
@@ -5974,6 +5976,7 @@ namespace Engine {
             ch |= Tr::SliderFloat("Turn the hand to lie on his skin, at most", &p.handTurnMax, 0.0f, 90.0f, "%.0f degrees");   // 2.7.9z
             help("How far a hand on him (or resting just above him) is turned at the wrist so its palm lies along his skin. 0 = never turned; "
                  "higher lets a hand the animation holds at a steep angle turn flat onto him.");
+            }
             ImGuiMCP::Unindent();
         }
         if (ch) SavePerfIni();
